@@ -10,6 +10,8 @@ extern "C" {
 
 void board_init(void);
 void uart_write(const char *buf, int len);
+uint8_t uart_read_byte(void);
+void uart_read_exact(uint8_t *buf, int len);
 
 /* 周期计数器：优先使用 DWT->CYCCNT；若仿真器未实现（读数不变），回退到 SysTick 扩展计数。 */
 void cycles_init(void);

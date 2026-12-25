@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""虚拟 MCU 串口 -> MQTT 桥接。
+"""虚拟 MCU 双向串口 <-> MQTT 桥接。
 
-Renode 把 USART2 暴露成 TCP 服务端（默认 3456）。本程序连接该端口，逐行读取固件输出的 JSON，
-校验字段后发布到 MQTT：
-
-    virtedge/<device>/status     "online" / "offline"（retained，遗嘱消息）
-    virtedge/<device>/boot       启动信息（retained）
-    virtedge/<device>/inference  每个窗口的检测结果
-    virtedge/<device>/summary    一轮测试的汇总（retained）
+Renode 把 USART2 暴露成 TCP 服务端（默认 3456）。本程序连接该端口：
+- 上行（MCU TX -> MQTT）：逐行读取固件输出的 JSON，校验后发布到：
+    virtedge/<device>/status        "online" / "offline"（retained，遗嘱消息）
+    virtedge/<device>/boot          启动信息（retained）
+    virtedge/<device>/inference     每个窗口的检测结果（含自测与流式）
+    virtedge/<device>/summary       自测汇总（retained）
+    virtedge/<device>/stream_ready  进入 UART RX 流式模式信号（retained）
+    virtedge/<device>/stream_error  流式帧校验/推理错误
+- 下行（MQTT -> MCU RX）：订阅
+    virtedge/<device>/rx/frame      原始 2058 字节二进制振动帧，直接写入 USART2 RX
 
 CI 中可用 --exit-on-done 在收到汇总行后退出，并用 --log 保存原始串口输出。
 """
@@ -15,8 +18,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import socket
 import sys
+import threading
 import time
 
 import paho.mqtt.client as mqtt
@@ -25,6 +30,7 @@ INFERENCE_FIELDS = {"seq": int, "label": int, "score": (int, float), "anomaly": 
                     "feat_cyc": int, "inf_cyc": int, "q_out": list}
 BOOT_FIELDS = {"fw": str, "n": int, "threshold": (int, float), "clk": str, "cpu_hz": int}
 DONE_FIELDS = {"n": int, "tp": int, "fp": int, "tn": int, "fn": int, "inf_cyc_avg": int}
+STREAM_READY_FIELDS = {"frame_bytes": int}
 
 
 def classify(msg: dict) -> str | None:
@@ -35,6 +41,10 @@ def classify(msg: dict) -> str | None:
         if "error" in msg:
             return "summary"
         kind, spec = "summary", DONE_FIELDS
+    elif msg.get("stream_ready") is True:
+        kind, spec = "stream_ready", STREAM_READY_FIELDS
+    elif msg.get("stream") is True and "error" in msg:
+        return "stream_error" if isinstance(msg["error"], str) else None
     elif "seq" in msg:
         kind, spec = "inference", INFERENCE_FIELDS
     else:
@@ -148,8 +158,34 @@ def main() -> int:
     args = ap.parse_args()
 
     base = f"virtedge/{args.device}"
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"bridge-{args.device}")
+    rx_topic = f"{base}/rx/frame"
+    sock_lock = threading.Lock()
+    uart_sock: list[socket.socket | None] = [None]
+    stats = {"boot": 0, "inference": 0, "summary": 0, "stream_ready": 0,
+             "stream_error": 0, "rx_frames": 0, "invalid": 0}
+
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"bridge-{args.device}-{os.getpid()}")
     client.will_set(f"{base}/status", "offline", qos=1, retain=True)
+
+    def on_connect(c, userdata, flags, reason_code, properties):
+        c.subscribe(rx_topic, qos=1)
+
+    def on_message(c, userdata, msg):
+        if msg.topic != rx_topic or not msg.payload:
+            return
+        with sock_lock:
+            s = uart_sock[0]
+            if s is None:
+                return
+            try:
+                s.sendall(msg.payload)
+                stats["rx_frames"] += 1
+            except OSError as e:
+                print(f"[bridge] uart tx failed: {e}", file=sys.stderr, flush=True)
+
+    client.on_connect = on_connect
+    client.on_message = on_message
+
     deadline = time.monotonic() + args.connect_timeout
     while True:
         try:
@@ -161,13 +197,16 @@ def main() -> int:
             time.sleep(0.5)
     client.loop_start()
     client.publish(f"{base}/status", "online", qos=1, retain=True)
+    # 清除上一轮残留的 retained stream_ready，避免推流器在重启前抢发帧
+    client.publish(f"{base}/stream_ready", b"", qos=1, retain=True)
     print(f"[bridge] connected to mqtt {args.mqtt_host}:{args.mqtt_port}, topic prefix {base}", flush=True)
 
     log = open(args.log, "a", encoding="utf-8") if args.log else None
-    stats = {"boot": 0, "inference": 0, "summary": 0, "invalid": 0}
     rc = 0
     try:
         sock = connect_uart(args.uart_host, args.uart_port, args.connect_timeout)
+        with sock_lock:
+            uart_sock[0] = sock
         if args.renode_monitor:
             trigger_renode_start(args.renode_monitor, args.connect_timeout)
         for raw in lines(sock):
@@ -189,13 +228,20 @@ def main() -> int:
             stats[kind] += 1
             msg["device"] = args.device
             msg["ts"] = time.time()
-            info = client.publish(f"{base}/{kind}", json.dumps(msg, separators=(",", ":")),
-                                  qos=1 if kind != "inference" else 0, retain=kind in ("boot", "summary"))
+            info = client.publish(
+                f"{base}/{kind}",
+                json.dumps(msg, separators=(",", ":")),
+                qos=1 if kind != "inference" else 0,
+                retain=kind in ("boot", "summary", "stream_ready"),
+            )
             if kind == "summary":
                 info.wait_for_publish(timeout=5)
                 print(f"[bridge] summary: {text}", flush=True)
                 if args.exit_on_done:
                     break
+            elif kind == "stream_ready":
+                info.wait_for_publish(timeout=5)
+                print(f"[bridge] MCU entered UART RX stream mode: {text}", flush=True)
         else:
             print("[bridge] uart closed", flush=True)
     except KeyboardInterrupt:
@@ -204,7 +250,10 @@ def main() -> int:
         print(f"[bridge] error: {e}", file=sys.stderr)
         rc = 2
     finally:
+        with sock_lock:
+            uart_sock[0] = None
         print(f"[bridge] stats: {json.dumps(stats)}", flush=True)
+        client.publish(f"{base}/stream_ready", b"", qos=1, retain=True)
         client.publish(f"{base}/status", "offline", qos=1, retain=True).wait_for_publish(timeout=5)
         client.loop_stop()
         client.disconnect()

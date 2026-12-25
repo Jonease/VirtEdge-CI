@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231f6feb'/%3E%3Cpath d='M4 18h6l3-9 5 14 3-5h7' fill='none' stroke='%23fff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <title>VirtEdge-CI · 轴承异常检测实时看板</title>
   <script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
@@ -37,7 +38,7 @@
       background: var(--panel);
       border-bottom: 1px solid var(--border);
     }
-    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
     .brand h1 { margin: 0; font-size: 18px; font-weight: 600; }
     .pill {
       display: inline-flex;
@@ -52,10 +53,11 @@
     }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
     .pill.online .dot { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .pill.stream .dot { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
     .pill.connecting .dot { background: var(--warn); }
     .pill.offline .dot { background: var(--danger); }
     .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-    .controls input {
+    .controls input, .stream-bar select {
       background: var(--bg);
       color: var(--text);
       border: 1px solid var(--border);
@@ -64,7 +66,7 @@
       font-size: 13px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
-    .controls button {
+    button {
       background: #21262d;
       color: var(--text);
       border: 1px solid var(--border);
@@ -73,10 +75,12 @@
       font-size: 13px;
       cursor: pointer;
     }
-    .controls button.primary { background: #1f6feb; border-color: #388bfd; }
-    .controls button:hover { filter: brightness(1.12); }
+    button.primary { background: #1f6feb; border-color: #388bfd; }
+    button.active { background: #1f6feb; border-color: #58a6ff; color: #fff; font-weight: 600; }
+    button.danger-active { background: #b62324; border-color: #f85149; color: #fff; font-weight: 600; }
+    button:hover { filter: brightness(1.12); }
 
-    main { max-width: 1360px; margin: 0 auto; padding: 18px 20px 28px; display: grid; gap: 16px; }
+    main { max-width: 1360px; margin: 0 auto; padding: 16px 20px 28px; display: grid; gap: 14px; }
     .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
     .card {
       background: var(--panel);
@@ -84,6 +88,17 @@
       border-radius: 10px;
       padding: 14px 16px;
     }
+    .stream-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 11px 16px;
+    }
+    .stream-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .stream-title { font-size: 13px; font-weight: 600; color: var(--text); margin-right: 4px; }
+    .stream-label { font-size: 12px; color: var(--muted); }
     .kpi-label { font-size: 12px; color: var(--muted); }
     .kpi-value { font-size: 24px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
     .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; font-family: ui-monospace, monospace; }
@@ -92,7 +107,7 @@
 
     .charts { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
     @media (max-width: 960px) { .charts { grid-template-columns: 1fr; } }
-    .chart-box { position: relative; height: 300px; margin-top: 8px; }
+    .chart-box { position: relative; height: 290px; margin-top: 8px; }
     .card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
     .card-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
     .card-head span { font-size: 12px; color: var(--muted); }
@@ -101,7 +116,7 @@
     th, td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: right; }
     th:first-child, td:first-child, th:nth-child(2), td:nth-child(2), th:nth-child(5), td:nth-child(5) { text-align: left; }
     th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--panel); }
-    .table-wrap { max-height: 260px; overflow-y: auto; margin-top: 8px; }
+    .table-wrap { max-height: 240px; overflow-y: auto; margin-top: 8px; }
     .tag {
       display: inline-block;
       padding: 1px 7px;
@@ -111,6 +126,7 @@
     }
     .tag.anom { background: rgba(248, 81, 73, 0.18); color: var(--danger); }
     .tag.norm { background: rgba(63, 185, 80, 0.16); color: var(--ok); }
+    .tag.rx { background: rgba(88, 166, 255, 0.18); color: var(--accent); margin-left: 4px; }
   </style>
 </head>
 <body>
@@ -119,6 +135,7 @@
       <h1>VirtEdge-CI 轴承异常检测</h1>
       <span id="mqtt-pill" class="pill offline"><span class="dot"></span><span id="mqtt-state">未连接</span></span>
       <span id="dev-pill" class="pill offline"><span class="dot"></span><span id="dev-state">MCU 离线</span></span>
+      <span id="stream-pill" class="pill"><span class="dot"></span><span id="stream-state">等待流式就绪</span></span>
     </div>
     <div class="controls">
       <input id="ws-url" value="ws://localhost:9001" size="22" title="MQTT WebSocket 地址" />
@@ -129,6 +146,29 @@
   </header>
 
   <main>
+    <section class="card stream-bar">
+      <div class="stream-group">
+        <span class="stream-title">UART RX 实时流控</span>
+        <button id="mode-auto" class="active" data-mode="auto">自动巡检</button>
+        <button id="mode-normal" data-mode="normal">正常 (3 hp)</button>
+        <button id="mode-fault" data-mode="fault">注入故障 (3 hp)</button>
+      </div>
+      <div class="stream-group">
+        <span class="stream-label">环境底噪 SNR</span>
+        <select id="snr-select">
+          <option value="clean" selected>clean (无附加噪声)</option>
+          <option value="15">15 dB</option>
+          <option value="10">10 dB</option>
+          <option value="5">5 dB</option>
+          <option value="0">0 dB</option>
+          <option value="-3">-3 dB</option>
+          <option value="-6">-6 dB (INT8 饱和区)</option>
+        </select>
+        <button id="btn-pause">暂停推流</button>
+        <span id="stream-cfg-hint" class="stream-label">未同步推流器</span>
+      </div>
+    </section>
+
     <section class="kpis">
       <div class="card">
         <div class="kpi-label">已接收窗口</div>
@@ -143,7 +183,7 @@
       <div class="card">
         <div class="kpi-label">最近异常分数 / 阈值</div>
         <div id="kpi-score" class="kpi-value">—</div>
-        <div id="kpi-thr" class="kpi-sub">阈值: —</div>
+        <div id="kpi-thr" class="kpi-sub">阈值: 3.0958</div>
       </div>
       <div class="card">
         <div class="kpi-label">平均推理周期（估算）</div>
@@ -160,7 +200,7 @@
     <section class="charts">
       <div class="card">
         <div class="card-head">
-          <h2>重构误差分数（对数坐标）与异常阈值</h2>
+          <h2>重构误差分数（对数坐标）与 LOLO 异常阈值</h2>
           <span id="chart-hint">订阅 virtedge/virtedge-01/#</span>
         </div>
         <div class="chart-box"><canvas id="scoreChart"></canvas></div>
@@ -168,7 +208,7 @@
       <div class="card">
         <div class="card-head">
           <h2>每窗计算周期（Renode 功能仿真）</h2>
-          <span>按 168 MHz 换算仅供回归参考</span>
+          <span>168 MHz 估算</span>
         </div>
         <div class="chart-box"><canvas id="cycChart"></canvas></div>
       </div>
@@ -184,7 +224,7 @@
           <thead>
             <tr>
               <th>序号</th>
-              <th>场景</th>
+              <th>场景 / 来源</th>
               <th>标签</th>
               <th>分数</th>
               <th>判定</th>
@@ -200,25 +240,24 @@
   </main>
 
   <script>
-    const MAX_POINTS = 300;
+    const MAX_POINTS = 120;
     const SCENARIO_LABELS = ["0-2hp clean", "3hp clean", "3hp 5dB", "3hp 0dB", "3hp -3dB"];
     let client = null;
+    let pollTimer = null;
+    let transport = "ws";
+    let lastHttpId = 0;
     let state = resetState();
+    let streamCfg = { mode: "auto", snr_db: null, paused: false };
 
     function resetState() {
       return {
-        threshold: 1.060389,
+        threshold: 3.095788,
         cpuHz: 168000000,
         count: 0,
+        streamCount: 0,
         anomalies: 0,
         tp: 0, fp: 0, tn: 0, fn: 0,
         sumFeat: 0, sumInf: 0,
-        labels: [],
-        scores: [],
-        thrLine: [],
-        pointColors: [],
-        featCyc: [],
-        infCyc: [],
       };
     }
 
@@ -231,17 +270,17 @@
             label: "异常分数 (MSE)",
             data: [],
             borderColor: "#58a6ff",
-            borderWidth: 1.5,
-            pointRadius: 3,
+            borderWidth: 1.6,
+            pointRadius: 3.2,
             pointBackgroundColor: [],
             tension: 0.12,
           },
           {
-            label: "阈值",
+            label: "LOLO 阈值",
             data: [],
             borderColor: "#f85149",
             borderDash: [6, 4],
-            borderWidth: 1.5,
+            borderWidth: 1.6,
             pointRadius: 0,
           },
         ],
@@ -280,12 +319,51 @@
     });
 
     function setPill(id, textId, cls, text) {
-      document.getElementById(id).className = "pill " + cls;
+      document.getElementById(id).className = cls ? ("pill " + cls) : "pill";
       document.getElementById(textId).textContent = text;
     }
 
+    function renderStreamCfg() {
+      for (const m of ["auto", "normal", "fault"]) {
+        const el = document.getElementById("mode-" + m);
+        if (m === streamCfg.mode) {
+          el.className = m === "fault" ? "danger-active" : "active";
+        } else {
+          el.className = "";
+        }
+      }
+      const snrEl = document.getElementById("snr-select");
+      snrEl.value = streamCfg.snr_db == null ? "clean" : String(streamCfg.snr_db);
+      const pauseBtn = document.getElementById("btn-pause");
+      pauseBtn.textContent = streamCfg.paused ? "继续推流" : "暂停推流";
+      pauseBtn.className = streamCfg.paused ? "active" : "";
+      const snrText = streamCfg.snr_db == null ? "clean" : `${streamCfg.snr_db} dB`;
+      document.getElementById("stream-cfg-hint").textContent =
+        `模式: ${streamCfg.mode} · SNR: ${snrText}${streamCfg.paused ? " · 已暂停" : ""}`;
+    }
+
+    function sendCmd(patch) {
+      streamCfg = { ...streamCfg, ...patch };
+      renderStreamCfg();
+      const dev = document.getElementById("dev-id").value.trim() || "virtedge-01";
+      if (transport === "http") {
+        fetch(`/api/cmd?device=${encodeURIComponent(dev)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patch),
+        }).catch(() => {});
+        return;
+      }
+      if (!client || !client.connected) return;
+      client.publish(`virtedge/${dev}/cmd`, JSON.stringify(patch), { qos: 1 });
+    }
+
     function clearData() {
+      const prevThr = state.threshold;
+      const prevHz = state.cpuHz;
       state = resetState();
+      state.threshold = prevThr;
+      state.cpuHz = prevHz;
       scoreChart.data.labels = [];
       scoreChart.data.datasets[0].data = [];
       scoreChart.data.datasets[0].pointBackgroundColor = [];
@@ -307,9 +385,12 @@
     }
 
     function handleBoot(msg) {
+      if (!msg) return;
       if (typeof msg.threshold === "number") state.threshold = msg.threshold;
       if (typeof msg.cpu_hz === "number") state.cpuHz = msg.cpu_hz;
-      document.getElementById("kpi-fw").textContent = `FW: ${msg.fw || "?"} · N=${msg.n ?? "?"}`;
+      if (state.streamCount === 0) {
+        document.getElementById("kpi-fw").textContent = `FW: ${msg.fw || "?"} · 自测=${msg.n ?? "?"}`;
+      }
       document.getElementById("kpi-thr").textContent = `阈值: ${state.threshold.toFixed(4)}`;
       if (msg.arena_used != null) {
         document.getElementById("kpi-arena").textContent = `${msg.arena_used} B`;
@@ -319,11 +400,14 @@
 
     function handleInference(msg) {
       state.count += 1;
+      if (msg.stream) state.streamCount += 1;
       if (msg.anomaly) state.anomalies += 1;
-      if (msg.anomaly && msg.label === 1) state.tp++;
-      else if (msg.anomaly && msg.label === 0) state.fp++;
-      else if (!msg.anomaly && msg.label === 0) state.tn++;
-      else state.fn++;
+      if (msg.label === 0 || msg.label === 1) {
+        if (msg.anomaly && msg.label === 1) state.tp++;
+        else if (msg.anomaly && msg.label === 0) state.fp++;
+        else if (!msg.anomaly && msg.label === 0) state.tn++;
+        else state.fn++;
+      }
       state.sumFeat += msg.feat_cyc || 0;
       state.sumInf += msg.inf_cyc || 0;
 
@@ -333,6 +417,9 @@
       const featUs = (avgFeat * 1e6 / state.cpuHz).toFixed(1);
 
       document.getElementById("kpi-count").textContent = String(state.count);
+      if (state.streamCount > 0) {
+        document.getElementById("kpi-fw").textContent = `实时流式帧: ${state.streamCount} · 总计 ${state.count}`;
+      }
       const anomEl = document.getElementById("kpi-anom");
       anomEl.textContent = String(state.anomalies);
       anomEl.className = "kpi-value " + (state.anomalies > 0 ? "danger" : "ok");
@@ -358,10 +445,12 @@
       const tr = document.createElement("tr");
       const totalUs = (((msg.feat_cyc || 0) + (msg.inf_cyc || 0)) * 1e6 / state.cpuHz).toFixed(1);
       const scText = msg.sc != null ? (SCENARIO_LABELS[msg.sc] || `#${msg.sc}`) : "—";
+      const rxTag = msg.stream ? '<span class="tag rx">RX</span>' : "";
+      const labText = msg.label === 1 ? "故障" : (msg.label === 0 ? "正常" : "未知");
       tr.innerHTML = `
         <td>#${msg.seq}</td>
-        <td>${scText}</td>
-        <td>${msg.label === 1 ? "故障" : "正常"}</td>
+        <td>${scText}${rxTag}</td>
+        <td>${labText}</td>
         <td>${Number(msg.score).toFixed(4)}</td>
         <td><span class="tag ${msg.anomaly ? "anom" : "norm"}">${msg.anomaly ? "ANOMALY" : "NORMAL"}</span></td>
         <td>${(msg.feat_cyc || 0).toLocaleString()}</td>
@@ -372,6 +461,7 @@
     }
 
     function handleSummary(msg) {
+      if (!msg) return;
       if (msg.error) {
         document.getElementById("summary-line").textContent = `固件报错: ${msg.error}`;
         return;
@@ -380,13 +470,57 @@
       const r = msg.tp + msg.fn ? msg.tp / (msg.tp + msg.fn) : 0;
       const f1 = p + r ? (2 * p * r) / (p + r) : 0;
       document.getElementById("summary-line").textContent =
-        `本轮完成 N=${msg.n} · F1=${f1.toFixed(4)} · 平均推理 ${msg.inf_cyc_avg} cyc · 平均特征 ${msg.feat_cyc_avg} cyc`;
+        `自测完成 N=${msg.n} · F1=${f1.toFixed(4)} · 平均推理 ${msg.inf_cyc_avg} cyc · 平均特征 ${msg.feat_cyc_avg} cyc`;
     }
 
-    function connect() {
+    function stopTransports() {
       if (client) { client.end(true); client = null; }
-      const url = document.getElementById("ws-url").value.trim();
-      const dev = document.getElementById("dev-id").value.trim() || "virtedge-01";
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    }
+
+    function startHttpPolling(dev) {
+      transport = "http";
+      lastHttpId = 0;
+      let pollInFlight = false;
+      document.getElementById("chart-hint").textContent = `同源 HTTP 适配 · virtedge/${dev}/#`;
+      const poll = async () => {
+        if (pollInFlight) return;
+        pollInFlight = true;
+        try {
+          const resp = await fetch(`/api/state?device=${encodeURIComponent(dev)}&since=${lastHttpId}`, { cache: "no-store" });
+          if (!resp.ok) throw new Error(String(resp.status));
+          const snap = await resp.json();
+          setPill("mqtt-pill", "mqtt-state", snap.mqtt_connected ? "online" : "connecting",
+                  snap.mqtt_connected ? "MQTT 已连接" : "Broker 重连中…");
+          const online = snap.status === "online";
+          setPill("dev-pill", "dev-state", online ? "online" : "offline", online ? "MCU 在线" : "MCU 离线");
+          setPill("stream-pill", "stream-state", snap.stream_ready ? "stream" : "",
+                  snap.stream_ready ? "UART RX 流式就绪" : "等待流式就绪");
+          if (snap.boot) handleBoot(snap.boot);
+          if (snap.summary) handleSummary(snap.summary);
+          if (snap.stream_cfg) {
+            streamCfg = { ...streamCfg, ...snap.stream_cfg };
+            renderStreamCfg();
+          }
+          if (Array.isArray(snap.events)) {
+            for (const ev of snap.events) {
+              if (ev._id <= lastHttpId) continue;
+              lastHttpId = ev._id;
+              handleInference(ev);
+            }
+          }
+        } catch {
+          setPill("mqtt-pill", "mqtt-state", "offline", "HTTP 连接断开");
+        } finally {
+          pollInFlight = false;
+        }
+      };
+      poll();
+      pollTimer = setInterval(poll, 350);
+    }
+
+    function startWebSocket(url, dev) {
+      transport = "ws";
       const prefix = `virtedge/${dev}`;
       document.getElementById("chart-hint").textContent = `订阅 ${prefix}/#`;
       setPill("mqtt-pill", "mqtt-state", "connecting", "连接中…");
@@ -406,22 +540,69 @@
           setPill("dev-pill", "dev-state", online ? "online" : "offline", online ? "MCU 在线" : "MCU 离线");
           return;
         }
+        if (topic === `${prefix}/stream_ready`) {
+          const ready = text.trim().length > 0;
+          setPill("stream-pill", "stream-state", ready ? "stream" : "", ready ? "UART RX 流式就绪" : "等待流式就绪");
+          return;
+        }
         let msg;
         try { msg = JSON.parse(text); } catch { return; }
         if (topic === `${prefix}/boot`) handleBoot(msg);
         else if (topic === `${prefix}/inference`) handleInference(msg);
         else if (topic === `${prefix}/summary`) handleSummary(msg);
+        else if (topic === `${prefix}/stream_cfg`) {
+          streamCfg = { ...streamCfg, ...msg };
+          renderStreamCfg();
+        } else if (topic === `${prefix}/stream_error`) {
+          document.getElementById("summary-line").textContent = `流式帧异常: seq=${msg.seq} error=${msg.error}`;
+        }
       });
     }
 
-    document.getElementById("btn-connect").addEventListener("click", connect);
-    document.getElementById("btn-clear").addEventListener("click", clearData);
+    async function connect(forceWs = false) {
+      stopTransports();
+      const url = document.getElementById("ws-url").value.trim();
+      const dev = document.getElementById("dev-id").value.trim() || "virtedge-01";
+      const qTransport = new URLSearchParams(location.search).get("transport");
 
-    // 默认按当前主机推断 WebSocket 地址（本地打开 file:// 时回退到 localhost）
-    if (location.hostname && location.hostname !== "localhost") {
+      if (!forceWs && qTransport !== "ws" && location.protocol.startsWith("http")) {
+        try {
+          const probe = await fetch(`/api/state?device=${encodeURIComponent(dev)}&since=999999999`, { cache: "no-store" });
+          if (probe.ok) {
+            startHttpPolling(dev);
+            return;
+          }
+        } catch {
+          // 静态托管无 /api/state，直接走 MQTT over WebSocket
+        }
+      }
+      startWebSocket(url, dev);
+    }
+
+    document.getElementById("btn-connect").addEventListener("click", () => connect(true));
+    document.getElementById("btn-clear").addEventListener("click", clearData);
+    for (const m of ["auto", "normal", "fault"]) {
+      document.getElementById("mode-" + m).addEventListener("click", () => sendCmd({ mode: m }));
+    }
+    document.getElementById("snr-select").addEventListener("change", (e) => {
+      const v = e.target.value;
+      sendCmd({ snr_db: v === "clean" ? null : Number(v) });
+    });
+    document.getElementById("btn-pause").addEventListener("click", () => {
+      sendCmd({ paused: !streamCfg.paused });
+    });
+
+    const params = new URLSearchParams(location.search);
+    if (params.get("ws")) {
+      document.getElementById("ws-url").value = params.get("ws");
+    } else if (location.hostname && location.hostname !== "localhost") {
       document.getElementById("ws-url").value = `ws://${location.hostname}:9001`;
     }
-    connect();
+    if (params.get("device")) {
+      document.getElementById("dev-id").value = params.get("device");
+    }
+    renderStreamCfg();
+    connect(false);
   </script>
 </body>
 </html>

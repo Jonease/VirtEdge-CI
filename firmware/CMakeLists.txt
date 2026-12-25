@@ -81,15 +81,24 @@ target_compile_definitions(tflm PUBLIC
 target_compile_options(tflm PRIVATE -w -fsigned-char)
 
 # ---------------------------------------------------------------- 应用
-add_executable(virtedge.elf
+option(VE_SKIP_SELFTEST "Skip embedded self-test and enter UART RX streaming mode immediately" OFF)
+
+set(APP_SRCS
   src/main.cc
   src/board.c
   src/features.c
   src/inference.cc
   src/syscalls.c
   model/model_data.cc
-  model/test_vectors.c
 )
+if(NOT VE_SKIP_SELFTEST)
+  list(APPEND APP_SRCS model/test_vectors.c)
+endif()
+
+add_executable(virtedge.elf ${APP_SRCS})
+if(VE_SKIP_SELFTEST)
+  target_compile_definitions(virtedge.elf PRIVATE VE_SKIP_SELFTEST=1)
+endif()
 execute_process(COMMAND git describe --always --dirty
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
   OUTPUT_VARIABLE VE_GIT_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)

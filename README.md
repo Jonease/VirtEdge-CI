@@ -2,7 +2,9 @@
 
 零硬件虚拟 MCU 上的 INT8 轴承异常检测与虚拟 HIL CI。
 
-项目在 Renode 仿真的 STM32F407VG（Cortex-M4F）上运行 TFLite Micro + CMSIS-NN INT8 全量化自编码器，对 CWRU 轴承振动数据做无监督异常检测。虚拟 MCU 通过 USART2 逐窗输出 JSON，宿主机桥接转发到 Mosquitto MQTT，并在纯静态 Web 看板上实时展示。GitHub Actions 无头运行整条虚拟 HIL 与端到端 MQTT 链路，自动校验 Flash/RAM/Arena 占用、Golden 逐位一致性、跨负载与加噪分场景 F1/ROC-AUC 及周期回归。
+项目在 Renode 仿真的 STM32F407VG（Cortex-M4F）上运行 TFLite Micro + CMSIS-NN INT8 全量化自编码器，对 CWRU 轴承振动数据做无监督异常检测。固件支持 **300 窗多场景自测** 与 **UART RX 二进制帧实时流式推理** 双模式：虚拟 MCU 通过 USART2 双向与宿主机桥接通讯，结果经 Mosquitto MQTT 推送到实时 Web 看板，并支持在看板上实时切换工况、注入故障与调节环境底噪 SNR。GitHub Actions 无头运行整条虚拟 HIL 与双向 MQTT 链路，自动校验 Flash/RAM/Arena 占用、Golden 逐位一致性、跨负载与加噪分场景 F1/ROC-AUC、CRC-16 流式推理及周期回归。
+
+![VirtEdge-CI 实时看板（正常 3 hp → 故障注入 → 恢复正常，虚拟 STM32F407 经 UART RX 实时推理）](docs/dashboard_live.png)
 
 ## 架构
 
@@ -13,13 +15,15 @@ CWRU 48 kHz (统一抽取至 12 kHz，0-2 hp 训练 / 3 hp 完整留出)
                                 │
                                 ▼
 Renode STM32F407VG ──► CMSIS-DSP 1024 点 RFFT (36 维特征) ──► TFLM + CMSIS-NN INT8 推理
-                                │
-                          USART2 JSONL (TCP 3456)
-                                │
-                                ▼
-                       host/bridge.py ──► Mosquitto (1883 / WS 9001) ──► host/dashboard/index.html
-                                │
-                       GitHub Actions CI (renode-test + check_resources + evaluate + E2E MQTT)
+        ▲                                                              │
+        │  USART2 RX: 2058 B 二进制帧 ('VE'+seq+meta+1024×int16+CRC16)  │ USART2 TX: JSONL
+        └──────────────────── host/bridge.py (TCP 3456) ◄──────────────┘
+                                       ▲  │
+                    rx/frame (MQTT)    │  ▼  boot / inference / summary / stream_ready
+                              Mosquitto (1883 / WS 9001)
+                                ▲              │
+                  cmd (MQTT)    │              ▼
+      host/streamer.py ◄────────┴──────► host/dashboard_server.py + host/dashboard/index.html
 ```
 
 ## 目录结构
@@ -27,12 +31,13 @@ Renode STM32F407VG ──► CMSIS-DSP 1024 点 RFFT (36 维特征) ──► TF
 | 目录 / 文件 | 说明 |
 |---|---|
 | `training/` | CWRU 数据下载与统一 12 kHz 下采样（`cwru.py`）、36 维特征提取参考实现（`features.py`）、跨负载噪声增强训练与 LOLO 无监督阈值标定（`train.py`），以及入库的模型、指标与 golden（`artifacts/`） |
-| `firmware/` | STM32F407VG 裸机固件（CMake + `arm-none-eabi-gcc`）：寄存器级 USART2 与 DWT/SysTick 周期计数、CMSIS-DSP 1024 点 RFFT 特征提取、TFLM + CMSIS-NN INT8 推理、零堆 JSON 输出 |
+| `firmware/` | STM32F407VG 裸机固件（CMake + `arm-none-eabi-gcc`）：寄存器级 USART2 收发与 DWT/SysTick 周期计数、CMSIS-DSP 1024 点 RFFT、TFLM + CMSIS-NN INT8 推理、零堆 JSON 输出、UART RX CRC-16 二进制流式循环（可选 `-DVE_SKIP_SELFTEST=ON` 跳过内置自测） |
 | `renode/` | Renode 平台配置（`virtedge.repl`）、仿真启动脚本（`virtedge.resc`）和 Robot Framework HIL 测试（`virtedge.robot`） |
-| `host/` | 串口到 MQTT 桥接（`bridge.py`）、Mosquitto 配置（`mosquitto.conf`）、纯静态 mqtt.js + Chart.js 看板（`dashboard/index.html`）与本地一键编排（`docker-compose.yml`） |
-| `tools/` | Flash/RAM/Arena 门限检查（`check_resources.py`）、Golden 对齐与分场景 F1/AUC/周期回归评估（`evaluate.py`）、基线 Δ 对比报告生成（`render_report.py`）、端到端 MQTT 校验（`verify_e2e_mqtt.py`）与性能基线（`baseline.json`） |
-| `tests/` | `pytest` 单元测试与门禁负向测试：验证 `>1 LSB` 漂移、周期退化、分场景 F1 跌落、Flash/RAM/Arena 超限与串口协议异常均能可靠触发失败 |
-| `.github/workflows/` | 自动虚拟 HIL CI（`ci.yml`，含 `pytest`、Job Summary 与 PR 基线 Δ 幂等评论）与手动重新训练工作流（`train.yml`） |
+| `host/` | 二进制帧协议（`protocol.py`）、双向串口↔MQTT 桥接（`bridge.py`）、实时振动推流与流控（`streamer.py`）、同源 HTTP/MQTT 看板服务（`dashboard_server.py`）、实时看板（`dashboard/index.html`）、Mosquitto 配置（`mosquitto.conf`）与一键编排（`docker-compose.yml`） |
+| `tools/` | Flash/RAM/Arena 门限检查（`check_resources.py`）、Golden 对齐与分场景评估（`evaluate.py`）、基线 Δ 对比报告生成（`render_report.py`）、自测与流式端到端 MQTT 校验（`verify_e2e_mqtt.py`、`verify_e2e_stream.py`）与性能基线（`baseline.json`） |
+| `tests/` | `pytest` 单元测试与门禁负向测试：验证 `>1 LSB` 漂移、周期退化、分场景 F1 跌落、Flash/RAM/Arena 超限、CRC-16 错帧与串口协议异常均能可靠拦截 |
+| `docs/` | 看板真实运行截图（`dashboard_live.png`） |
+| `.github/workflows/` | 自动虚拟 HIL CI（`ci.yml`，含 `pytest`、双向流式 E2E、Job Summary 与 PR 基线 Δ 幂等评论）与手动重新训练工作流（`train.yml`） |
 
 ## 评估协议与关键发现
 
@@ -62,17 +67,18 @@ Renode STM32F407VG ──► CMSIS-DSP 1024 点 RFFT (36 维特征) ──► TF
 
 ## 虚拟 HIL 实测结果（STM32F407VG @ Renode 1.15.3）
 
-固件内置 5 场景 × 60 条平衡测试向量（共 300 条，9 类故障分层抽样），每次 CI 在 Renode 中无头跑完：
+固件内置 5 场景 × 60 条平衡测试向量（共 300 条，9 类故障分层抽样），完成后自动进入 UART RX 实时流式模式，每次 CI 在 Renode 中无头跑完两阶段验证：
 
 | 指标 | 实测值 | 门限 |
 |---|---:|---:|
-| 固件本体 Flash（代码 + TFLM + CMSIS-DSP + 9.3 KB 模型，不含内置测试向量） | 61,548 B (~60.1 KB) | ≤ 256 KB |
-| 总 Flash（含 615.0 KB 300 条测试向量） | 676,548 B (~660.7 KB) | ≤ 1 MB |
-| 总 RAM（data + bss，含 8 KB 栈与 4 KB Arena） | 25,760 B (~25.2 KB) | ≤ 64 KB |
+| 固件本体 Flash（双模式代码 + TFLM + CMSIS-DSP + 9.3 KB 模型，不含测试向量） | 62,084 B (~60.6 KB) | ≤ 256 KB |
+| 总 Flash（含 615.0 KB 300 条测试向量） | 677,084 B (~661.2 KB) | ≤ 1 MB |
+| 总 RAM（data + bss，含 8 KB 栈、4 KB Arena、2 KB RX 帧缓冲） | 27,808 B (~27.2 KB) | ≤ 64 KB |
 | TFLM Tensor Arena 实占 | 2,260 / 4,096 B | ≤ 8 KB |
 | MCU vs Python Golden `q_out` 最大绝对误差（300 × 36 = 10,800 输出） | **0 LSB**（100% 逐位一致） | ≤ 1 LSB |
 | 虚拟 MCU 分场景表现（`in_domain_clean` / `3hp clean` / `5 dB` / `0 dB` / `-3 dB`） | F1 = 1.00 / 1.00 / 1.00 / 1.00 / 0.9836（全部 AUC = 1.00） | 分场景门限全绿 |
-| 平均特征提取 / INT8 推理周期（Renode SysTick @ 168 MHz 估算） | 80,648 cyc (≈480 µs) / 18,610 cyc (≈111 µs) | 相对基线 ≤ +10% |
+| UART RX 双向流式验证（前导杂字节重同步 + CRC 错帧拦截 + 10 帧实时 3 hp 推理） | CRC 拦截 ✓ · 10/10 到达 · 最大偏差 **0 LSB** | ≤ 1 LSB |
+| 平均特征提取 / INT8 推理周期（Renode SysTick @ 168 MHz 估算） | 80,647 cyc (≈480 µs) / 18,610 cyc (≈111 µs) | 相对基线 ≤ +10% |
 
 > Renode 为功能级仿真而非周期精确模型，周期数用于版本间性能回归监控，按 168 MHz 换算的微秒仅供参考。
 
@@ -84,15 +90,18 @@ Renode STM32F407VG ──► CMSIS-DSP 1024 点 RFFT (36 维特征) ──► TF
 # 拉取固定 commit 的 CMSIS-DSP / cmsis_device_f4 并生成带 CMSIS-NN 的 TFLM 源码树
 bash firmware/scripts/fetch_deps.sh
 
-# 交叉编译 STM32F407VG 固件（需要 gcc-arm-none-eabi 与 cmake）
+# 交叉编译 STM32F407VG 双模式固件（需要 gcc-arm-none-eabi 与 cmake）
 cmake -S firmware -B firmware/build
 cmake --build firmware/build -j
+
+# 可选：跳过内置自测，编译仅占 ~62 KB Flash 的纯流式固件
+# cmake -S firmware -B firmware/build -DVE_SKIP_SELFTEST=ON
 ```
 
 ### 2. 运行门禁单测、虚拟 HIL 测试与基线对比报告
 
 ```bash
-# 运行门禁正向/负向单元测试（无需 ARM 工具链与 TensorFlow）
+# 运行 34 个正向/负向门禁与协议单测（无需 ARM 工具链与 TensorFlow）
 pytest -v tests/
 
 mkdir -p build
@@ -118,7 +127,7 @@ python3 tools/render_report.py \
   --out build/pr_report.md
 ```
 
-### 3. 本地一键启动 MQTT + 虚拟 MCU + 看板
+### 3. 本地一键启动虚拟 MCU + 实时流式推流 + 交互看板
 
 先完成步骤 1 生成 `firmware/build/virtedge.elf`，然后：
 
@@ -126,7 +135,7 @@ python3 tools/render_report.py \
 cd host && docker compose up
 ```
 
-浏览器打开 `http://localhost:8080` 查看实时异常分数、阈值线、场景标签、周期统计与推理事件流（看板通过 `ws://localhost:9001` 直连 Mosquitto）。
+浏览器打开 `http://localhost:8080`（默认自动适配同源 `/api/state`，纯静态托管时直连 `ws://localhost:9001`）。虚拟 STM32F407 跑完 300 窗自测后自动切换到 `UART RX 流式就绪`，即可在页面顶部实时切换 **自动巡检 / 正常 (3 hp) / 注入故障 (3 hp)** 与 **环境底噪 SNR**，观察虚拟 MCU 实时推理曲线跨越 LOLO 阈值线。
 
 ### 4. 重新训练与导出模型（可选）
 

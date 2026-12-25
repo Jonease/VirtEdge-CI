@@ -102,6 +102,10 @@ def parse_uart(path: pathlib.Path):
             boot = obj
         elif obj.get("done") is True:
             summary = obj
+        elif obj.get("stream_ready") is True:
+            continue
+        elif obj.get("stream") is True:
+            continue
         elif "seq" in obj:
             rows[int(obj["seq"])] = obj
         else:

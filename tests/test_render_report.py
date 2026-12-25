@@ -50,13 +50,17 @@ def test_render_report_pass_and_marker():
                 "feat_cyc_avg": 80648, "inf_cyc_avg": 18610}
     e2e = {"device": "ci-test", "boot_received": True, "summary_received": True,
            "inference_received": 300, "inference_expected": 300, "passed": True}
+    e2e_stream = {"device": "ci-test", "crc_error_rejected": True, "stream_sent": 10,
+                  "stream_received": 10, "decision_matched": 10, "max_q_out_diff": 0, "passed": True}
 
-    md = render_report.render_report(resources, evaluation, baseline, e2e, commit="abcdef1234567")
+    md = render_report.render_report(resources, evaluation, baseline, e2e, e2e_stream, commit="abcdef1234567")
     assert md.startswith(render_report.COMMENT_MARKER)
     assert "**总体结果：PASS**" in md
     assert "提交：`abcdef1`" in md
     assert "+1,000 B (+1.62%)" in md
     assert "300 / 300" in md
+    assert "10 / 10" in md
+    assert "CRC 错帧拦截=True" in md
     assert "### 失败门禁" not in md
 
 

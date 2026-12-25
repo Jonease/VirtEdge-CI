@@ -96,7 +96,7 @@ jobs:
             --out build/eval.json \
             --markdown build/summary.md
 
-      - name: Verify end-to-end Renode -> Bridge -> Mosquitto
+      - name: Verify end-to-end Renode <-> Bridge <-> Mosquitto (Self-test + UART RX Stream)
         run: |
           sudo systemctl stop mosquitto 2>/dev/null || true
           mosquitto -c host/mosquitto.conf -d
@@ -105,7 +105,8 @@ jobs:
           ~/renode/renode --disable-xwt --port=1234 -e "include @renode/virtedge.resc" \
             > build/renode_e2e.log 2>&1 &
           RENODE_PID=$!
-          trap 'kill $RENODE_PID 2>/dev/null || true' EXIT
+          BRIDGE_PID=""
+          trap 'kill $BRIDGE_PID $RENODE_PID 2>/dev/null || true' EXIT
 
           rm -f build/sub_ready
           python3 tools/verify_e2e_mqtt.py \
@@ -124,11 +125,18 @@ jobs:
             --uart-host localhost --uart-port 3456 \
             --mqtt-host localhost --mqtt-port 1883 \
             --renode-monitor localhost:1234 \
-            --device ci-test --exit-on-done \
-            --log build/bridge_uart.jsonl
+            --device ci-test \
+            --log build/bridge_uart.jsonl \
+            > build/bridge_e2e.log 2>&1 &
+          BRIDGE_PID=$!
 
           wait "$SUB_PID"
           cat build/e2e_mqtt.json
+
+          python3 tools/verify_e2e_stream.py \
+            --mqtt-host localhost --mqtt-port 1883 \
+            --device ci-test --n-per-class 5 \
+            --out build/e2e_stream.json
 
       - name: Render baseline-diff HIL report & publish summary
         if: always()
@@ -139,6 +147,7 @@ jobs:
               --eval build/eval.json \
               --baseline tools/baseline.json \
               --e2e-mqtt build/e2e_mqtt.json \
+              --e2e-stream build/e2e_stream.json \
               --commit "${{ github.event.pull_request.head.sha || github.sha }}" \
               --out build/pr_report.md
             cat build/pr_report.md >> "$GITHUB_STEP_SUMMARY"
@@ -180,4 +189,5 @@ jobs:
             build/summary.md
             build/pr_report.md
             build/e2e_mqtt.json
+            build/e2e_stream.json
             build/robot/

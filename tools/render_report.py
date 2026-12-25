@@ -54,6 +54,7 @@ def render_report(
     evaluation: dict | None,
     baseline: dict | None,
     e2e_mqtt: dict | None = None,
+    e2e_stream: dict | None = None,
     commit: str | None = None,
 ) -> str:
     base = baseline or (evaluation.get("baseline") if evaluation else None) or {}
@@ -75,11 +76,17 @@ def render_report(
             f"`e2e_mqtt`: 收到 {e2e_mqtt.get('inference_received')}/{e2e_mqtt.get('inference_expected')} "
             f"(boot={e2e_mqtt.get('boot_received')}, summary={e2e_mqtt.get('summary_received')})"
         )
+    if e2e_stream is not None and not e2e_stream.get("passed", False):
+        failed_checks.append(
+            f"`e2e_stream`: 收到 {e2e_stream.get('stream_received')}/{e2e_stream.get('stream_sent')} "
+            f"(crc_rejected={e2e_stream.get('crc_error_rejected')}, max_q_diff={e2e_stream.get('max_q_out_diff')})"
+        )
 
     all_present_ok = (
         (resources is None or resources.get("passed", False))
         and (evaluation is None or evaluation.get("passed", False))
         and (e2e_mqtt is None or e2e_mqtt.get("passed", False))
+        and (e2e_stream is None or e2e_stream.get("passed", False))
         and (resources is not None or evaluation is not None)
     )
 
@@ -193,17 +200,25 @@ def render_report(
         )
         lines.append("")
 
-    # 3. 端到端 MQTT 状态
-    if e2e_mqtt is not None:
-        lines.extend([
-            "### 端到端链路（Renode → Bridge → Mosquitto）",
-            "",
-            f"- 设备 `{e2e_mqtt.get('device')}`：boot={e2e_mqtt.get('boot_received')}，"
-            f"summary={e2e_mqtt.get('summary_received')}，"
-            f"推理消息 **{e2e_mqtt.get('inference_received')} / {e2e_mqtt.get('inference_expected')}** "
-            f"→ {_status_badge(e2e_mqtt.get('passed'))}",
-            "",
-        ])
+    # 3. 端到端 MQTT 与流式链路状态
+    if e2e_mqtt is not None or e2e_stream is not None:
+        lines.extend(["### 端到端链路（Renode ↔ Bridge ↔ Mosquitto）", ""])
+        if e2e_mqtt is not None:
+            lines.append(
+                f"- **自测上行**（设备 `{e2e_mqtt.get('device')}`）：boot={e2e_mqtt.get('boot_received')}，"
+                f"summary={e2e_mqtt.get('summary_received')}，"
+                f"推理消息 **{e2e_mqtt.get('inference_received')} / {e2e_mqtt.get('inference_expected')}** "
+                f"→ {_status_badge(e2e_mqtt.get('passed'))}"
+            )
+        if e2e_stream is not None:
+            lines.append(
+                f"- **UART RX 双向流式**（设备 `{e2e_stream.get('device')}`）："
+                f"CRC 错帧拦截={e2e_stream.get('crc_error_rejected')}，"
+                f"流式回包 **{e2e_stream.get('stream_received')} / {e2e_stream.get('stream_sent')}**，"
+                f"最大偏差 **{e2e_stream.get('max_q_out_diff')} LSB** "
+                f"→ {_status_badge(e2e_stream.get('passed'))}"
+            )
+        lines.append("")
 
     lines.append("> 注：Renode 为功能级仿真，周期数用于相对基线的回归监控，按 168 MHz 换算微秒仅供参考。")
     lines.append("")
@@ -216,6 +231,7 @@ def main() -> int:
     ap.add_argument("--eval", dest="evaluation", type=pathlib.Path)
     ap.add_argument("--baseline", type=pathlib.Path)
     ap.add_argument("--e2e-mqtt", type=pathlib.Path)
+    ap.add_argument("--e2e-stream", type=pathlib.Path)
     ap.add_argument("--commit")
     ap.add_argument("--out", type=pathlib.Path)
     args = ap.parse_args()
@@ -225,6 +241,7 @@ def main() -> int:
         evaluation=_load(args.evaluation),
         baseline=_load(args.baseline),
         e2e_mqtt=_load(args.e2e_mqtt),
+        e2e_stream=_load(args.e2e_stream),
         commit=args.commit,
     )
     if args.out:

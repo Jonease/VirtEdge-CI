@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""轻量看板静态服务 + 同源 HTTP/MQTT 适配层。
+
+默认静态托管 host/dashboard/；同时连接本地 Mosquitto (1883)，提供：
+  GET  /api/state?device=<dev>&since=<id>  返回设备状态、配置与增量推理事件
+  POST /api/cmd?device=<dev>               向 virtedge/<dev>/cmd 发布控制指令
+
+当浏览器直连 ws://...:9001 被代理/防火墙阻断时，看板会自动回退到同源 HTTP 接口，
+后端仍与真实 Mosquitto / bridge.py / streamer.py / Renode 虚拟 MCU 实时交互。
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import functools
+import http.server
+import json
+import os
+import pathlib
+import threading
+import time
+import urllib.parse
+
+import paho.mqtt.client as mqtt
+
+HERE = pathlib.Path(__file__).resolve().parent
+DASHBOARD_DIR = HERE / "dashboard"
+
+
+class MqttStore:
+    def __init__(self, host: str, port: int, max_events: int = 400):
+        self.lock = threading.Lock()
+        self.devices: dict[str, dict] = {}
+        self.max_events = max_events
+        self.connected = False
+        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"dash-srv-{os.getpid()}")
+        self.client.on_connect = self._on_connect
+        self.client.on_disconnect = self._on_disconnect
+        self.client.on_message = self._on_message
+        self._host = host
+        self._port = port
+
+    def start(self) -> None:
+        deadline = time.monotonic() + 30.0
+        while True:
+            try:
+                self.client.connect(self._host, self._port, keepalive=30)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.5)
+        self.client.loop_start()
+
+    def stop(self) -> None:
+        self.client.loop_stop()
+        self.client.disconnect()
+
+    def _dev(self, dev: str) -> dict:
+        if dev not in self.devices:
+            self.devices[dev] = {
+                "status": "offline",
+                "boot": None,
+                "summary": None,
+                "stream_ready": False,
+                "stream_cfg": None,
+                "stream_error": None,
+                "next_id": 1,
+                "events": collections.deque(maxlen=self.max_events),
+            }
+        return self.devices[dev]
+
+    def _on_connect(self, c, userdata, flags, reason_code, properties):
+        self.connected = True
+        c.subscribe("virtedge/#", qos=0)
+
+    def _on_disconnect(self, c, userdata, disconnect_flags, reason_code, properties):
+        self.connected = False
+
+    def _on_message(self, c, userdata, msg):
+        parts = msg.topic.split("/", 2)
+        if len(parts) < 3 or parts[0] != "virtedge":
+            return
+        dev, kind = parts[1], parts[2]
+        text = msg.payload.decode("utf-8", errors="replace").strip()
+        with self.lock:
+            d = self._dev(dev)
+            if kind == "status":
+                d["status"] = text or "offline"
+                return
+            if kind == "stream_ready":
+                d["stream_ready"] = len(text) > 0
+                return
+            if not text:
+                return
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError:
+                return
+            if kind == "boot":
+                d["boot"] = data
+            elif kind == "summary":
+                d["summary"] = data
+            elif kind == "stream_cfg":
+                d["stream_cfg"] = data
+            elif kind == "stream_error":
+                d["stream_error"] = data
+            elif kind == "inference":
+                eid = d["next_id"]
+                d["next_id"] += 1
+                d["events"].append({"_id": eid, **data})
+
+    def snapshot(self, dev: str, since: int = 0) -> dict:
+        with self.lock:
+            d = self._dev(dev)
+            evts = [e for e in d["events"] if e["_id"] > since]
+            return {
+                "mqtt_connected": self.connected,
+                "device": dev,
+                "status": d["status"],
+                "boot": d["boot"],
+                "summary": d["summary"],
+                "stream_ready": d["stream_ready"],
+                "stream_cfg": d["stream_cfg"],
+                "stream_error": d["stream_error"],
+                "last_id": d["next_id"] - 1,
+                "events": evts,
+            }
+
+    def send_cmd(self, dev: str, payload: dict) -> None:
+        self.client.publish(f"virtedge/{dev}/cmd", json.dumps(payload, separators=(",", ":")), qos=1)
+
+
+class DashboardHandler(http.server.SimpleHTTPRequestHandler):
+    store: MqttStore
+
+    def log_message(self, fmt, *args):
+        pass  # 保持日志简洁
+
+    def _send_json(self, code: int, obj: dict) -> None:
+        body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/state":
+            qs = urllib.parse.parse_qs(parsed.query)
+            dev = qs.get("device", ["virtedge-01"])[0]
+            try:
+                since = int(qs.get("since", ["0"])[0])
+            except ValueError:
+                since = 0
+            self._send_json(200, self.store.snapshot(dev, since))
+            return
+        super().do_GET()
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/cmd":
+            qs = urllib.parse.parse_qs(parsed.query)
+            dev = qs.get("device", ["virtedge-01"])[0]
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(min(length, 8192))
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError("not a JSON object")
+            except Exception as e:
+                self._send_json(400, {"error": str(e)})
+                return
+            self.store.send_cmd(dev, payload)
+            self._send_json(200, {"ok": True})
+            return
+        self._send_json(404, {"error": "not found"})
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--bind", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--mqtt-host", default="localhost")
+    ap.add_argument("--mqtt-port", type=int, default=1883)
+    ap.add_argument("--dir", type=pathlib.Path, default=DASHBOARD_DIR)
+    args = ap.parse_args()
+
+    store = MqttStore(args.mqtt_host, args.mqtt_port)
+    store.start()
+    handler = functools.partial(DashboardHandler, directory=str(args.dir))
+    DashboardHandler.store = store
+    httpd = http.server.ThreadingHTTPServer((args.bind, args.port), handler)
+    print(f"[dashboard_server] serving {args.dir} on http://{args.bind}:{args.port} (mqtt {args.mqtt_host}:{args.mqtt_port})",
+          flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+        store.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

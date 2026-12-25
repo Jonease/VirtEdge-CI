@@ -36,9 +36,31 @@ services:
                               --mqtt-host mosquitto --mqtt-port 1883
                               --renode-monitor renode:1234"
 
-  dashboard:
-    image: nginx:alpine
-    ports:
-      - "8080:80"
+  streamer:
+    image: python:3.12-slim
+    depends_on:
+      - mosquitto
+      - bridge
     volumes:
-      - ./dashboard:/usr/share/nginx/html:ro
+      - ./:/app/host:ro
+      - ../firmware/model/test_vectors.c:/app/firmware/model/test_vectors.c:ro
+      - ../training/artifacts/golden.json:/app/training/artifacts/golden.json:ro
+    working_dir: /app/host
+    command: >
+      sh -c "pip install -q --no-cache-dir -r requirements.txt &&
+             python streamer.py --mqtt-host mosquitto --mqtt-port 1883
+                                --device virtedge-01 --mode auto --interval-ms 200"
+
+  dashboard:
+    image: python:3.12-slim
+    depends_on:
+      - mosquitto
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./:/app:ro
+    working_dir: /app
+    command: >
+      sh -c "pip install -q --no-cache-dir -r requirements.txt &&
+             python dashboard_server.py --bind 0.0.0.0 --port 8080
+                                        --mqtt-host mosquitto --mqtt-port 1883"

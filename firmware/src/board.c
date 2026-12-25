@@ -28,6 +28,18 @@ void uart_write(const char *buf, int len) {
   }
 }
 
+uint8_t uart_read_byte(void) {
+  while (!(USART2->SR & USART_SR_RXNE)) {
+  }
+  return (uint8_t)(USART2->DR & 0xFFu);
+}
+
+void uart_read_exact(uint8_t *buf, int len) {
+  for (int i = 0; i < len; ++i) {
+    buf[i] = uart_read_byte();
+  }
+}
+
 /* ------------------------------------------------------------------ 周期计数 */
 static volatile uint32_t s_systick_wraps;
 static int s_use_dwt;
