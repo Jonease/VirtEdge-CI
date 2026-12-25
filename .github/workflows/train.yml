@@ -1,0 +1,33 @@
+name: Retrain INT8 Model
+
+on:
+  workflow_dispatch:
+    inputs:
+      epochs:
+        description: "Training epochs"
+        required: false
+        default: "300"
+
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install training dependencies
+        run: python3 -m pip install -q -r training/requirements.txt
+      - name: Download CWRU dataset and train INT8 autoencoder
+        run: |
+          python3 training/train.py \
+            --data /tmp/cwru \
+            --download \
+            --epochs "${{ inputs.epochs }}"
+      - name: Upload model & firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: retrained-model
+          path: |
+            training/artifacts/
+            firmware/model/

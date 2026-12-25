@@ -1,0 +1,10 @@
+{
+  "note": "STM32F407VG (Renode 1.15.3, SysTick @ 168 MHz) 初始性能与资源基线，用于 CI 回归检查",
+  "renode_version": "1.15.3",
+  "cpu_hz": 168000000,
+  "feat_cyc_avg": 80728,
+  "inf_cyc_avg": 18607,
+  "flash_firmware_bytes": 61508,
+  "ram_total_bytes": 25760,
+  "arena_used_bytes": 2260
+}

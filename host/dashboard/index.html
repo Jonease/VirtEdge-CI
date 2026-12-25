@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VirtEdge-CI · 轴承异常检测实时看板</title>
+  <script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --ok: #3fb950;
+      --warn: #d29922;
+      --danger: #f85149;
+      --accent: #58a6ff;
+      --purple: #bc8cff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 20px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand h1 { margin: 0; font-size: 18px; font-weight: 600; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: #0d1117;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+    .pill.online .dot { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .pill.connecting .dot { background: var(--warn); }
+    .pill.offline .dot { background: var(--danger); }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .controls input {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 13px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .controls button {
+      background: #21262d;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .controls button.primary { background: #1f6feb; border-color: #388bfd; }
+    .controls button:hover { filter: brightness(1.12); }
+
+    main { max-width: 1360px; margin: 0 auto; padding: 18px 20px 28px; display: grid; gap: 16px; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); }
+    .kpi-value { font-size: 24px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; font-family: ui-monospace, monospace; }
+    .kpi-value.danger { color: var(--danger); }
+    .kpi-value.ok { color: var(--ok); }
+
+    .charts { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+    @media (max-width: 960px) { .charts { grid-template-columns: 1fr; } }
+    .chart-box { position: relative; height: 300px; margin-top: 8px; }
+    .card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+    .card-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
+    .card-head span { font-size: 12px; color: var(--muted); }
+
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-family: ui-monospace, monospace; }
+    th, td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: right; }
+    th:first-child, td:first-child, th:nth-child(4), td:nth-child(4) { text-align: left; }
+    th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--panel); }
+    .table-wrap { max-height: 260px; overflow-y: auto; margin-top: 8px; }
+    .tag {
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .tag.anom { background: rgba(248, 81, 73, 0.18); color: var(--danger); }
+    .tag.norm { background: rgba(63, 185, 80, 0.16); color: var(--ok); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>VirtEdge-CI 轴承异常检测</h1>
+      <span id="mqtt-pill" class="pill offline"><span class="dot"></span><span id="mqtt-state">未连接</span></span>
+      <span id="dev-pill" class="pill offline"><span class="dot"></span><span id="dev-state">MCU 离线</span></span>
+    </div>
+    <div class="controls">
+      <input id="ws-url" value="ws://localhost:9001" size="22" title="MQTT WebSocket 地址" />
+      <input id="dev-id" value="virtedge-01" size="13" title="设备 ID" />
+      <button id="btn-connect" class="primary">连接</button>
+      <button id="btn-clear">清空</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="kpis">
+      <div class="card">
+        <div class="kpi-label">已接收窗口</div>
+        <div id="kpi-count" class="kpi-value">0</div>
+        <div id="kpi-fw" class="kpi-sub">FW: —</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">检测到异常</div>
+        <div id="kpi-anom" class="kpi-value ok">0</div>
+        <div id="kpi-cm" class="kpi-sub">TP/FP/TN/FN: —</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">最近异常分数 / 阈值</div>
+        <div id="kpi-score" class="kpi-value">—</div>
+        <div id="kpi-thr" class="kpi-sub">阈值: —</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">平均推理周期（估算）</div>
+        <div id="kpi-inf" class="kpi-value">—</div>
+        <div id="kpi-feat" class="kpi-sub">特征提取: —</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">TFLM Tensor Arena</div>
+        <div id="kpi-arena" class="kpi-value">—</div>
+        <div id="kpi-clk" class="kpi-sub">时钟源: —</div>
+      </div>
+    </section>
+
+    <section class="charts">
+      <div class="card">
+        <div class="card-head">
+          <h2>重构误差分数（对数坐标）与异常阈值</h2>
+          <span id="chart-hint">订阅 virtedge/virtedge-01/#</span>
+        </div>
+        <div class="chart-box"><canvas id="scoreChart"></canvas></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>每窗计算周期（Renode 功能仿真）</h2>
+          <span>按 168 MHz 换算仅供回归参考</span>
+        </div>
+        <div class="chart-box"><canvas id="cycChart"></canvas></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>最近推理事件</h2>
+        <span id="summary-line">等待数据…</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>序号</th>
+              <th>标签</th>
+              <th>分数</th>
+              <th>判定</th>
+              <th>特征周期</th>
+              <th>推理周期</th>
+              <th>估算总耗时</th>
+            </tr>
+          </thead>
+          <tbody id="event-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const MAX_POINTS = 200;
+    let client = null;
+    let state = resetState();
+
+    function resetState() {
+      return {
+        threshold: 1.060389,
+        cpuHz: 168000000,
+        count: 0,
+        anomalies: 0,
+        tp: 0, fp: 0, tn: 0, fn: 0,
+        sumFeat: 0, sumInf: 0,
+        labels: [],
+        scores: [],
+        thrLine: [],
+        pointColors: [],
+        featCyc: [],
+        infCyc: [],
+      };
+    }
+
+    const scoreChart = new Chart(document.getElementById("scoreChart"), {
+      type: "line",
+      data: {
+        labels: [],
+        datasets: [
+          {
+            label: "异常分数 (MSE)",
+            data: [],
+            borderColor: "#58a6ff",
+            borderWidth: 1.5,
+            pointRadius: 3,
+            pointBackgroundColor: [],
+            tension: 0.12,
+          },
+          {
+            label: "阈值",
+            data: [],
+            borderColor: "#f85149",
+            borderDash: [6, 4],
+            borderWidth: 1.5,
+            pointRadius: 0,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        animation: false,
+        scales: {
+          x: { ticks: { color: "#8b949e", maxTicksLimit: 12 }, grid: { color: "#21262d" } },
+          y: { type: "logarithmic", ticks: { color: "#8b949e" }, grid: { color: "#21262d" } },
+        },
+        plugins: { legend: { labels: { color: "#e6edf3" } } },
+      },
+    });
+
+    const cycChart = new Chart(document.getElementById("cycChart"), {
+      type: "line",
+      data: {
+        labels: [],
+        datasets: [
+          { label: "特征提取周期", data: [], borderColor: "#bc8cff", borderWidth: 1.5, pointRadius: 0 },
+          { label: "INT8 推理周期", data: [], borderColor: "#3fb950", borderWidth: 1.5, pointRadius: 0 },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        animation: false,
+        scales: {
+          x: { ticks: { color: "#8b949e", maxTicksLimit: 8 }, grid: { color: "#21262d" } },
+          y: { beginAtZero: true, ticks: { color: "#8b949e" }, grid: { color: "#21262d" } },
+        },
+        plugins: { legend: { labels: { color: "#e6edf3" } } },
+      },
+    });
+
+    function setPill(id, textId, cls, text) {
+      document.getElementById(id).className = "pill " + cls;
+      document.getElementById(textId).textContent = text;
+    }
+
+    function clearData() {
+      state = resetState();
+      scoreChart.data.labels = [];
+      scoreChart.data.datasets[0].data = [];
+      scoreChart.data.datasets[0].pointBackgroundColor = [];
+      scoreChart.data.datasets[1].data = [];
+      scoreChart.update();
+      cycChart.data.labels = [];
+      cycChart.data.datasets[0].data = [];
+      cycChart.data.datasets[1].data = [];
+      cycChart.update();
+      document.getElementById("event-body").innerHTML = "";
+      document.getElementById("kpi-count").textContent = "0";
+      document.getElementById("kpi-anom").textContent = "0";
+      document.getElementById("kpi-anom").className = "kpi-value ok";
+      document.getElementById("kpi-cm").textContent = "TP/FP/TN/FN: —";
+      document.getElementById("kpi-score").textContent = "—";
+      document.getElementById("kpi-inf").textContent = "—";
+      document.getElementById("kpi-feat").textContent = "特征提取: —";
+      document.getElementById("summary-line").textContent = "已清空，等待数据…";
+    }
+
+    function handleBoot(msg) {
+      if (typeof msg.threshold === "number") state.threshold = msg.threshold;
+      if (typeof msg.cpu_hz === "number") state.cpuHz = msg.cpu_hz;
+      document.getElementById("kpi-fw").textContent = `FW: ${msg.fw || "?"} · N=${msg.n ?? "?"}`;
+      document.getElementById("kpi-thr").textContent = `阈值: ${state.threshold.toFixed(4)}`;
+      if (msg.arena_used != null) {
+        document.getElementById("kpi-arena").textContent = `${msg.arena_used} B`;
+        document.getElementById("kpi-clk").textContent = `配额 ${msg.arena_size} B · 时钟 ${msg.clk || "?"}`;
+      }
+    }
+
+    function handleInference(msg) {
+      state.count += 1;
+      if (msg.anomaly) state.anomalies += 1;
+      if (msg.anomaly && msg.label === 1) state.tp++;
+      else if (msg.anomaly && msg.label === 0) state.fp++;
+      else if (!msg.anomaly && msg.label === 0) state.tn++;
+      else state.fn++;
+      state.sumFeat += msg.feat_cyc || 0;
+      state.sumInf += msg.inf_cyc || 0;
+
+      const avgInf = state.sumInf / state.count;
+      const avgFeat = state.sumFeat / state.count;
+      const infUs = (avgInf * 1e6 / state.cpuHz).toFixed(1);
+      const featUs = (avgFeat * 1e6 / state.cpuHz).toFixed(1);
+
+      document.getElementById("kpi-count").textContent = String(state.count);
+      const anomEl = document.getElementById("kpi-anom");
+      anomEl.textContent = String(state.anomalies);
+      anomEl.className = "kpi-value " + (state.anomalies > 0 ? "danger" : "ok");
+      document.getElementById("kpi-cm").textContent = `TP ${state.tp} / FP ${state.fp} / TN ${state.tn} / FN ${state.fn}`;
+      document.getElementById("kpi-score").textContent = Number(msg.score).toFixed(4);
+      document.getElementById("kpi-thr").textContent = `阈值: ${state.threshold.toFixed(4)}`;
+      document.getElementById("kpi-inf").textContent = `${Math.round(avgInf).toLocaleString()} cyc`;
+      document.getElementById("kpi-feat").textContent = `推理 ≈${infUs} µs · 特征 ≈${featUs} µs`;
+
+      const pushCap = (arr, v) => { arr.push(v); if (arr.length > MAX_POINTS) arr.shift(); };
+      pushCap(scoreChart.data.labels, `#${msg.seq}`);
+      pushCap(scoreChart.data.datasets[0].data, Math.max(Number(msg.score), 1e-4));
+      pushCap(scoreChart.data.datasets[0].pointBackgroundColor, msg.anomaly ? "#f85149" : "#3fb950");
+      pushCap(scoreChart.data.datasets[1].data, state.threshold);
+      scoreChart.update();
+
+      pushCap(cycChart.data.labels, `#${msg.seq}`);
+      pushCap(cycChart.data.datasets[0].data, msg.feat_cyc);
+      pushCap(cycChart.data.datasets[1].data, msg.inf_cyc);
+      cycChart.update();
+
+      const tbody = document.getElementById("event-body");
+      const tr = document.createElement("tr");
+      const totalUs = (((msg.feat_cyc || 0) + (msg.inf_cyc || 0)) * 1e6 / state.cpuHz).toFixed(1);
+      tr.innerHTML = `
+        <td>#${msg.seq}</td>
+        <td>${msg.label === 1 ? "故障" : "正常"}</td>
+        <td>${Number(msg.score).toFixed(4)}</td>
+        <td><span class="tag ${msg.anomaly ? "anom" : "norm"}">${msg.anomaly ? "ANOMALY" : "NORMAL"}</span></td>
+        <td>${(msg.feat_cyc || 0).toLocaleString()}</td>
+        <td>${(msg.inf_cyc || 0).toLocaleString()}</td>
+        <td>${totalUs} µs</td>`;
+      tbody.prepend(tr);
+      while (tbody.children.length > 60) tbody.removeChild(tbody.lastChild);
+    }
+
+    function handleSummary(msg) {
+      if (msg.error) {
+        document.getElementById("summary-line").textContent = `固件报错: ${msg.error}`;
+        return;
+      }
+      const p = msg.tp + msg.fp ? msg.tp / (msg.tp + msg.fp) : 0;
+      const r = msg.tp + msg.fn ? msg.tp / (msg.tp + msg.fn) : 0;
+      const f1 = p + r ? (2 * p * r) / (p + r) : 0;
+      document.getElementById("summary-line").textContent =
+        `本轮完成 N=${msg.n} · F1=${f1.toFixed(4)} · 平均推理 ${msg.inf_cyc_avg} cyc · 平均特征 ${msg.feat_cyc_avg} cyc`;
+    }
+
+    function connect() {
+      if (client) { client.end(true); client = null; }
+      const url = document.getElementById("ws-url").value.trim();
+      const dev = document.getElementById("dev-id").value.trim() || "virtedge-01";
+      const prefix = `virtedge/${dev}`;
+      document.getElementById("chart-hint").textContent = `订阅 ${prefix}/#`;
+      setPill("mqtt-pill", "mqtt-state", "connecting", "连接中…");
+
+      client = mqtt.connect(url, { reconnectPeriod: 2000, connectTimeout: 5000 });
+      client.on("connect", () => {
+        setPill("mqtt-pill", "mqtt-state", "online", "MQTT 已连接");
+        client.subscribe(`${prefix}/#`);
+      });
+      client.on("reconnect", () => setPill("mqtt-pill", "mqtt-state", "connecting", "重连中…"));
+      client.on("close", () => setPill("mqtt-pill", "mqtt-state", "offline", "已断开"));
+      client.on("error", () => setPill("mqtt-pill", "mqtt-state", "offline", "连接失败"));
+      client.on("message", (topic, payload) => {
+        const text = payload.toString("utf-8");
+        if (topic === `${prefix}/status`) {
+          const online = text.trim() === "online";
+          setPill("dev-pill", "dev-state", online ? "online" : "offline", online ? "MCU 在线" : "MCU 离线");
+          return;
+        }
+        let msg;
+        try { msg = JSON.parse(text); } catch { return; }
+        if (topic === `${prefix}/boot`) handleBoot(msg);
+        else if (topic === `${prefix}/inference`) handleInference(msg);
+        else if (topic === `${prefix}/summary`) handleSummary(msg);
+      });
+    }
+
+    document.getElementById("btn-connect").addEventListener("click", connect);
+    document.getElementById("btn-clear").addEventListener("click", clearData);
+
+    // 默认按当前主机推断 WebSocket 地址（本地打开 file:// 时回退到 localhost）
+    if (location.hostname && location.hostname !== "localhost") {
+      document.getElementById("ws-url").value = `ws://${location.hostname}:9001`;
+    }
+    connect();
+  </script>
+</body>
+</html>

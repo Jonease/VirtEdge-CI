@@ -1,0 +1,5 @@
+// VirtEdge-CI 平台：STM32F4 Discovery（STM32F407VG），主频按 168 MHz 建模。
+using "platforms/boards/stm32f4_discovery-kit.repl"
+
+nvic:
+    systickFrequency: 168000000

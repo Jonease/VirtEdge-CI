@@ -1,0 +1,19 @@
+:name: VirtEdge-CI
+:description: 虚拟 STM32F407 运行 INT8 轴承异常检测固件，USART2 通过 TCP 3456 暴露给宿主机桥接程序。
+
+$elf?=$ORIGIN/../firmware/build/virtedge.elf
+$uart_port?=3456
+
+using sysbus
+mach create "virtedge"
+machine LoadPlatformDescription $ORIGIN/virtedge.repl
+cpu PerformanceInMips 168
+
+macro reset
+"""
+    sysbus LoadELF $elf
+"""
+runMacro $reset
+
+emulation CreateServerSocketTerminal $uart_port "uart_term" false
+connector Connect sysbus.usart2 uart_term

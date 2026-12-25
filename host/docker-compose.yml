@@ -1,0 +1,44 @@
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    ports:
+      - "1883:1883"
+      - "9001:9001"
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+
+  renode:
+    image: antmicro/renode:1.15.3
+    volumes:
+      - ../firmware/build:/work/firmware/build:ro
+      - ../renode:/work/renode:ro
+    ports:
+      - "3456:3456"
+      - "1234:1234"
+    command:
+      - renode
+      - --disable-xwt
+      - --port=1234
+      - -e
+      - "include @/work/renode/virtedge.resc"
+
+  bridge:
+    image: python:3.12-slim
+    depends_on:
+      - mosquitto
+      - renode
+    volumes:
+      - ./:/app:ro
+    working_dir: /app
+    command: >
+      sh -c "pip install -q --no-cache-dir -r requirements.txt &&
+             python bridge.py --uart-host renode --uart-port 3456
+                              --mqtt-host mosquitto --mqtt-port 1883
+                              --renode-monitor renode:1234"
+
+  dashboard:
+    image: nginx:alpine
+    ports:
+      - "8080:80"
+    volumes:
+      - ./dashboard:/usr/share/nginx/html:ro

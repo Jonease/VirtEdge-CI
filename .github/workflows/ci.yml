@@ -1,0 +1,146 @@
+name: VirtEdge-CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  RENODE_VERSION: "1.15.3"
+
+jobs:
+  virtual-hil:
+    name: Build, Renode HIL & E2E MQTT
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ARM toolchain, CMake and Mosquitto
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib \
+            cmake mosquitto mosquitto-clients
+          arm-none-eabi-gcc --version | head -1
+
+      - name: Install Python test & bridge dependencies
+        run: |
+          python3 -m pip install -q -r host/requirements.txt \
+            robotframework==6.1 robotframework-retryfailed==0.2.0 psutil pyyaml pillow
+
+      - name: Cache firmware third_party (TFLM + CMSIS-NN + CMSIS-DSP)
+        id: cache-tp
+        uses: actions/cache@v4
+        with:
+          path: firmware/third_party
+          key: fw-tp-${{ hashFiles('firmware/scripts/fetch_deps.sh') }}
+
+      - name: Fetch firmware third_party
+        if: steps.cache-tp.outputs.cache-hit != 'true'
+        run: bash firmware/scripts/fetch_deps.sh
+
+      - name: Build STM32F407 firmware
+        run: |
+          cmake -S firmware -B firmware/build
+          cmake --build firmware/build -j"$(nproc)"
+
+      - name: Cache Renode portable
+        id: cache-renode
+        uses: actions/cache@v4
+        with:
+          path: ~/renode
+          key: renode-portable-${{ env.RENODE_VERSION }}
+
+      - name: Install Renode portable
+        if: steps.cache-renode.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/renode
+          curl -sSL -o /tmp/renode.tar.gz \
+            "https://github.com/renode/renode/releases/download/v${RENODE_VERSION}/renode-${RENODE_VERSION}.linux-portable.tar.gz"
+          tar xzf /tmp/renode.tar.gz -C ~/renode --strip-components=1
+          rm -f /tmp/renode.tar.gz
+
+      - name: Run Renode Robot HIL test
+        run: |
+          mkdir -p build
+          ~/renode/renode-test -r build/robot renode/virtedge.robot
+
+      - name: Check Flash / RAM / Arena budgets
+        run: |
+          python3 tools/check_resources.py \
+            --elf firmware/build/virtedge.elf \
+            --uart-log build/uart_output.jsonl \
+            --out build/resources.json
+
+      - name: Evaluate golden alignment, F1/AUC & cycle regression
+        run: |
+          python3 tools/evaluate.py \
+            --uart-log build/uart_output.jsonl \
+            --golden training/artifacts/golden.json \
+            --baseline tools/baseline.json \
+            --resources build/resources.json \
+            --out build/eval.json \
+            --markdown build/summary.md
+
+      - name: Verify end-to-end Renode -> Bridge -> Mosquitto
+        run: |
+          sudo systemctl stop mosquitto 2>/dev/null || true
+          mosquitto -c host/mosquitto.conf -d
+          sleep 1
+
+          ~/renode/renode --disable-xwt --port=1234 -e "include @renode/virtedge.resc" \
+            > build/renode_e2e.log 2>&1 &
+          RENODE_PID=$!
+          trap 'kill $RENODE_PID 2>/dev/null || true' EXIT
+
+          rm -f build/sub_ready
+          python3 tools/verify_e2e_mqtt.py \
+            --mqtt-host localhost --mqtt-port 1883 \
+            --device ci-test --expected 200 \
+            --ready-file build/sub_ready \
+            > build/e2e_mqtt.json &
+          SUB_PID=$!
+
+          for _ in $(seq 1 40); do
+            [ -f build/sub_ready ] && break
+            sleep 0.25
+          done
+
+          python3 host/bridge.py \
+            --uart-host localhost --uart-port 3456 \
+            --mqtt-host localhost --mqtt-port 1883 \
+            --renode-monitor localhost:1234 \
+            --device ci-test --exit-on-done \
+            --log build/bridge_uart.jsonl
+
+          wait "$SUB_PID"
+          cat build/e2e_mqtt.json
+
+      - name: Publish CI summary
+        if: always()
+        run: |
+          if [ -f build/summary.md ]; then
+            cat build/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload HIL artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: virtedge-hil-report
+          path: |
+            firmware/build/virtedge.elf
+            firmware/build/virtedge.map
+            build/uart_output.jsonl
+            build/resources.json
+            build/eval.json
+            build/summary.md
+            build/e2e_mqtt.json
+            build/robot/

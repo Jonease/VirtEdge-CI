@@ -1,0 +1,54 @@
+{
+  "seed": 20261225,
+  "threshold": 1.0603888034820557,
+  "threshold_quantile": 0.99,
+  "counts": {
+    "train": 1146,
+    "val": 118,
+    "test_normal": 118,
+    "test_fault": 3659
+  },
+  "model_bytes": 9288,
+  "params": 2562,
+  "float": {
+    "auc": 1.0,
+    "f1": 1.0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "fpr": 0.0,
+    "n": 3777
+  },
+  "int8": {
+    "auc": 1.0,
+    "f1": 1.0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "fpr": 0.0,
+    "n": 3777
+  },
+  "int8_recall_per_fault": {
+    "IR007": 1.0,
+    "IR014": 1.0,
+    "IR021": 1.0,
+    "B007": 1.0,
+    "B014": 1.0,
+    "B021": 1.0,
+    "OR007": 1.0,
+    "OR014": 1.0,
+    "OR021": 1.0
+  },
+  "mcu_vectors": {
+    "auc": 1.0,
+    "f1": 1.0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "fpr": 0.0,
+    "n": 200
+  },
+  "quant": {
+    "in_scale": 0.03543977066874504,
+    "in_zp": -1,
+    "out_scale": 0.028416046872735023,
+    "out_zp": -9
+  }
+}
