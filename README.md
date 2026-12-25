@@ -30,8 +30,9 @@ Renode STM32F407VG ──► CMSIS-DSP 1024 点 RFFT (36 维特征) ──► TF
 | `firmware/` | STM32F407VG 裸机固件（CMake + `arm-none-eabi-gcc`）：寄存器级 USART2 与 DWT/SysTick 周期计数、CMSIS-DSP 1024 点 RFFT 特征提取、TFLM + CMSIS-NN INT8 推理、零堆 JSON 输出 |
 | `renode/` | Renode 平台配置（`virtedge.repl`）、仿真启动脚本（`virtedge.resc`）和 Robot Framework HIL 测试（`virtedge.robot`） |
 | `host/` | 串口到 MQTT 桥接（`bridge.py`）、Mosquitto 配置（`mosquitto.conf`）、纯静态 mqtt.js + Chart.js 看板（`dashboard/index.html`）与本地一键编排（`docker-compose.yml`） |
-| `tools/` | Flash/RAM/Arena 门限检查（`check_resources.py`）、Golden 对齐与分场景 F1/AUC/周期回归评估（`evaluate.py`）、端到端 MQTT 校验（`verify_e2e_mqtt.py`）与性能基线（`baseline.json`） |
-| `.github/workflows/` | 自动虚拟 HIL CI（`ci.yml`）与手动重新训练工作流（`train.yml`） |
+| `tools/` | Flash/RAM/Arena 门限检查（`check_resources.py`）、Golden 对齐与分场景 F1/AUC/周期回归评估（`evaluate.py`）、基线 Δ 对比报告生成（`render_report.py`）、端到端 MQTT 校验（`verify_e2e_mqtt.py`）与性能基线（`baseline.json`） |
+| `tests/` | `pytest` 单元测试与门禁负向测试：验证 `>1 LSB` 漂移、周期退化、分场景 F1 跌落、Flash/RAM/Arena 超限与串口协议异常均能可靠触发失败 |
+| `.github/workflows/` | 自动虚拟 HIL CI（`ci.yml`，含 `pytest`、Job Summary 与 PR 基线 Δ 幂等评论）与手动重新训练工作流（`train.yml`） |
 
 ## 评估协议与关键发现
 
@@ -88,9 +89,12 @@ cmake -S firmware -B firmware/build
 cmake --build firmware/build -j
 ```
 
-### 2. 运行虚拟 HIL 测试与评估
+### 2. 运行门禁单测、虚拟 HIL 测试与基线对比报告
 
 ```bash
+# 运行门禁正向/负向单元测试（无需 ARM 工具链与 TensorFlow）
+pytest -v tests/
+
 mkdir -p build
 renode-test -r build/robot renode/virtedge.robot
 
@@ -106,6 +110,12 @@ python3 tools/evaluate.py \
   --resources build/resources.json \
   --out build/eval.json \
   --markdown build/summary.md
+
+python3 tools/render_report.py \
+  --resources build/resources.json \
+  --eval build/eval.json \
+  --baseline tools/baseline.json \
+  --out build/pr_report.md
 ```
 
 ### 3. 本地一键启动 MQTT + 虚拟 MCU + 看板

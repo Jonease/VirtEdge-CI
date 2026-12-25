@@ -5,6 +5,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+  pull-requests: write
+
 env:
   RENODE_VERSION: "1.15.3"
 
@@ -15,10 +19,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -33,11 +37,14 @@ jobs:
       - name: Install Python test & bridge dependencies
         run: |
           python3 -m pip install -q -r host/requirements.txt \
-            robotframework==6.1 robotframework-retryfailed==0.2.0 psutil pyyaml pillow
+            pytest robotframework==6.1 robotframework-retryfailed==0.2.0 psutil pyyaml pillow
+
+      - name: Run unit & negative-gate tests (pytest)
+        run: pytest -v tests/
 
       - name: Cache firmware third_party (TFLM + CMSIS-NN + CMSIS-DSP)
         id: cache-tp
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: firmware/third_party
           key: fw-tp-${{ hashFiles('firmware/scripts/fetch_deps.sh') }}
@@ -53,7 +60,7 @@ jobs:
 
       - name: Cache Renode portable
         id: cache-renode
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/renode
           key: renode-portable-${{ env.RENODE_VERSION }}
@@ -123,16 +130,45 @@ jobs:
           wait "$SUB_PID"
           cat build/e2e_mqtt.json
 
-      - name: Publish CI summary
+      - name: Render baseline-diff HIL report & publish summary
         if: always()
         run: |
-          if [ -f build/summary.md ]; then
-            cat build/summary.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -f build/resources.json ] || [ -f build/eval.json ]; then
+            python3 tools/render_report.py \
+              --resources build/resources.json \
+              --eval build/eval.json \
+              --baseline tools/baseline.json \
+              --e2e-mqtt build/e2e_mqtt.json \
+              --commit "${{ github.event.pull_request.head.sha || github.sha }}" \
+              --out build/pr_report.md
+            cat build/pr_report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upsert PR baseline-diff comment
+        if: >-
+          always() &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          [ -s build/pr_report.md ] || exit 0
+          EXISTING_ID=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            --paginate --jq '.[] | select(.body | contains("<!-- virtedge-hil-report -->")) | .id' | head -1)
+          if [ -n "$EXISTING_ID" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_ID}" \
+              -F body=@build/pr_report.md > /dev/null
+            echo "Updated PR #${PR_NUMBER} comment ${EXISTING_ID}"
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+              -F body=@build/pr_report.md > /dev/null
+            echo "Created PR #${PR_NUMBER} comment"
           fi
 
       - name: Upload HIL artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: virtedge-hil-report
           path: |
@@ -142,5 +178,6 @@ jobs:
             build/resources.json
             build/eval.json
             build/summary.md
+            build/pr_report.md
             build/e2e_mqtt.json
             build/robot/
