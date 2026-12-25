@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""评估虚拟 MCU 串口输出：golden 一致性、检测效果（F1/AUC）与周期回归。
+"""评估虚拟 MCU 串口输出：golden 一致性、分场景检测效果（跨负载/多档 SNR）与周期回归。
 
 仅使用 Python 标准库，便于在 CI 轻量化环境中直接运行。
 """
@@ -25,7 +25,7 @@ def roc_auc(labels: list[int], scores: list[float]) -> float:
         j = i + 1
         while j < len(order) and scores[order[j]] == scores[order[i]]:
             j += 1
-        avg_rank = 0.5 * (i + 1 + j)  # 1-based average rank
+        avg_rank = 0.5 * (i + 1 + j)
         for k in range(i, j):
             ranks[order[k]] = avg_rank
         i = j
@@ -33,7 +33,7 @@ def roc_auc(labels: list[int], scores: list[float]) -> float:
     return (sum_pos_ranks - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
 
 
-def percentile(vals: list[int], q: float) -> float:
+def percentile(vals: list[float] | list[int], q: float) -> float:
     if not vals:
         return 0.0
     s = sorted(vals)
@@ -41,6 +41,44 @@ def percentile(vals: list[int], q: float) -> float:
     lo = int(pos)
     hi = min(lo + 1, len(s) - 1)
     return s[lo] + (s[hi] - s[lo]) * (pos - lo)
+
+
+def summarize_group(labels: list[int], scores: list[float], preds: list[bool]) -> dict:
+    tp = fp = tn = fn = 0
+    norm_s: list[float] = []
+    fault_s: list[float] = []
+    for y, sc, pred in zip(labels, scores, preds):
+        if y == 1:
+            fault_s.append(sc)
+            if pred:
+                tp += 1
+            else:
+                fn += 1
+        else:
+            norm_s.append(sc)
+            if pred:
+                fp += 1
+            else:
+                tn += 1
+    prec = tp / (tp + fp) if (tp + fp) else 0.0
+    rec = tp / (tp + fn) if (tp + fn) else 0.0
+    f1 = 2 * prec * rec / (prec + rec) if (prec + rec) else 0.0
+    fpr = fp / (fp + tn) if (fp + tn) else 0.0
+    auc = roc_auc(labels, scores) if labels else 0.0
+    return {
+        "n": len(labels),
+        "f1": f1,
+        "auc": auc,
+        "precision": prec,
+        "recall": rec,
+        "fpr": fpr,
+        "tp": tp,
+        "fp": fp,
+        "tn": tn,
+        "fn": fn,
+        "norm_p50": percentile(norm_s, 0.50),
+        "fault_p05": percentile(fault_s, 0.05),
+    }
 
 
 def parse_uart(path: pathlib.Path):
@@ -85,16 +123,18 @@ def render_markdown(report: dict, resources: dict | None) -> str:
             "|---|---:|---:|:---:|",
         ])
         by_name = {c["name"]: c for c in resources["checks"]}
+
         def row(label, val_s, key):
             c = by_name.get(key)
             if c is None:
                 return f"| {label} | {val_s} | — | — |"
             return f"| {label} | {val_s} | ≤ {c['limit']:,} B | {'PASS' if c['ok'] else 'FAIL'} |"
 
+        flash_tot = resources.get("flash_total_bytes", resources["sections"]["flash_total"])
         lines.append(row("固件本体 Flash（含模型，不含测试向量）", f"{resources['flash_firmware_bytes']:,} B", "flash_firmware_bytes"))
         lines.append(row("INT8 模型大小", f"{resources['model_bytes']:,} B", ""))
         lines.append(row("内置测试向量 Flash", f"{resources['test_vectors_bytes']:,} B", ""))
-        lines.append(row("总 Flash（text+data）", f"{resources['flash_total_bytes'] if 'flash_total_bytes' in resources else resources['sections']['flash_total']:,} B", "flash_total_bytes"))
+        lines.append(row("总 Flash（text+data）", f"{flash_tot:,} B", "flash_total_bytes"))
         lines.append(row("总 RAM（data+bss）", f"{resources['ram_total_bytes']:,} B", "ram_total_bytes"))
         if resources.get("arena_used_bytes") is not None:
             lines.append(row("TFLM Arena 实占", f"{resources['arena_used_bytes']:,} / {resources['arena_size_bytes']:,} B", "arena_used_bytes"))
@@ -104,27 +144,45 @@ def render_markdown(report: dict, resources: dict | None) -> str:
     m = report["detection"]
     lat = report["latency"]
     cpu_mhz = report["boot"]["cpu_hz"] / 1e6 if report.get("boot") and report["boot"].get("cpu_hz") else 168.0
-    lines.extend([
-        "### 检测效果与 Golden 对齐",
-        "",
-        "| 指标 | 数值 | 门限 | 状态 |",
-        "|---|---:|---:|:---:|",
-    ])
     checks = {c["name"]: c for c in report["checks"]}
+
     def ck(name):
         c = checks.get(name)
         return ("PASS" if c["ok"] else "FAIL") if c else "—"
 
-    lines.append(f"| 样本数（完成 / 期望） | {report['n_received']} / {report['n_expected']} | 全部完成 | {ck('complete_count')} |")
-    lines.append(f"| `q_out` 最大绝对误差 | {g['max_q_out_diff']} LSB | ≤ {checks['max_q_out_diff']['limit']} LSB | {ck('max_q_out_diff')} |")
-    lines.append(f"| `q_out` 完全一致率 | {g['q_out_exact_rate']*100:.2f}% | — | — |")
-    lines.append(f"| Score 最大绝对误差 | {g['max_score_diff']:.6f} | — | — |")
-    lines.append(f"| 异常判定一致率 | {g['decision_match_rate']*100:.2f}% | — | — |")
-    lines.append(f"| F1 | {m['f1']:.4f} | ≥ {checks['f1']['limit']:.2f} | {ck('f1')} |")
-    lines.append(f"| ROC-AUC | {m['auc']:.4f} | ≥ {checks['auc']['limit']:.2f} | {ck('auc')} |")
-    lines.append(f"| Precision / Recall / FPR | {m['precision']:.4f} / {m['recall']:.4f} / {m['fpr']:.4f} | — | — |")
-    lines.append(f"| 混淆矩阵 (TP/FP/TN/FN) | {m['tp']} / {m['fp']} / {m['tn']} / {m['fn']} | — | — |")
-    lines.append("")
+    lines.extend([
+        "### 总体检测效果与 Golden 对齐",
+        "",
+        "| 指标 | 数值 | 门限 | 状态 |",
+        "|---|---:|---:|:---:|",
+        f"| 样本数（完成 / 期望） | {report['n_received']} / {report['n_expected']} | 全部完成 | {ck('complete_count')} |",
+        f"| `q_out` 最大绝对误差 | {g['max_q_out_diff']} LSB | ≤ {checks['max_q_out_diff']['limit']} LSB | {ck('max_q_out_diff')} |",
+        f"| `q_out` 完全一致率 | {g['q_out_exact_rate']*100:.2f}% | — | — |",
+        f"| Score 最大绝对误差 | {g['max_score_diff']:.6f} | — | — |",
+        f"| 异常判定一致率 | {g['decision_match_rate']*100:.2f}% | — | — |",
+        f"| 总体 F1（含极低 SNR 压力场景） | {m['f1']:.4f} | ≥ {checks['f1']['limit']:.2f} | {ck('f1')} |",
+        f"| 总体 ROC-AUC | {m['auc']:.4f} | ≥ {checks['auc']['limit']:.2f} | {ck('auc')} |",
+        f"| Precision / Recall / FPR | {m['precision']:.4f} / {m['recall']:.4f} / {m['fpr']:.4f} | — | — |",
+        f"| 混淆矩阵 (TP/FP/TN/FN) | {m['tp']} / {m['fp']} / {m['tn']} / {m['fn']} | — | — |",
+        "",
+    ])
+
+    if report.get("by_scenario"):
+        lines.extend([
+            "### 分场景评估（0–2 hp 训练 / 未见 3 hp 跨负载 + 多档 SNR 环境底噪）",
+            "",
+            "| 场景 | 负载 | SNR | N | ROC-AUC | F1 | Precision | Recall | FPR | Max LSB | 门限 |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
+        ])
+        for sc in report["by_scenario"]:
+            snr_s = "clean" if sc.get("snr_db") is None else f"{sc['snr_db']} dB"
+            gate_ok = sc.get("passed", True)
+            lines.append(
+                f"| `{sc['name']}` | {sc.get('domain', '—')} | {snr_s} | {sc['n']} | "
+                f"{sc['auc']:.4f} | {sc['f1']:.4f} | {sc['precision']:.4f} | {sc['recall']:.4f} | "
+                f"{sc['fpr']:.4f} | {sc['max_q_out_diff']} | {'PASS' if gate_ok else 'FAIL'} |"
+            )
+        lines.append("")
 
     lines.extend([
         f"### 仿真周期与估算延迟（时钟源：`{report['boot'].get('clk', '?')}`，按 {cpu_mhz:.0f} MHz 估算）",
@@ -148,8 +206,8 @@ def main() -> int:
     ap.add_argument("--baseline", type=pathlib.Path)
     ap.add_argument("--resources", type=pathlib.Path, help="可选：check_resources.py 输出 JSON，用于合并 Markdown 摘要")
     ap.add_argument("--max-q-diff", type=int, default=1)
-    ap.add_argument("--min-f1", type=float, default=0.90)
-    ap.add_argument("--min-auc", type=float, default=0.95)
+    ap.add_argument("--min-f1", type=float, default=0.85, help="全场景总体 F1 门限")
+    ap.add_argument("--min-auc", type=float, default=0.95, help="全场景总体 ROC-AUC 门限")
     ap.add_argument("--max-cyc-regression", type=float, default=0.10, help="相对基线允许的最大周期增长比例")
     ap.add_argument("--out", type=pathlib.Path)
     ap.add_argument("--markdown", type=pathlib.Path)
@@ -157,6 +215,7 @@ def main() -> int:
 
     golden_doc = json.loads(args.golden.read_text(encoding="utf-8"))
     golden = golden_doc["vectors"]
+    scenario_specs = {sc["id"]: sc for sc in golden_doc.get("scenarios", [])}
     boot, rows, summary, invalid = parse_uart(args.uart_log)
 
     n_expected = len(golden)
@@ -167,13 +226,16 @@ def main() -> int:
     q_exact = 0
     max_score_diff = 0.0
     dec_matches = 0
+    sc_mismatch = 0
 
     labels: list[int] = []
     scores: list[float] = []
-    tp = fp = tn = fn = 0
+    preds: list[bool] = []
     feat_cycs: list[int] = []
     inf_cycs: list[int] = []
     tot_cycs: list[int] = []
+
+    by_sc_raw: dict[int, dict] = {}
 
     for g in golden:
         seq = g["seq"]
@@ -181,8 +243,11 @@ def main() -> int:
             continue
         r = rows[seq]
         gq, rq = g["q_out"], r["q_out"]
+        vec_q_diff = 0
         for a, b in zip(gq, rq):
             d = abs(int(a) - int(b))
+            if d > vec_q_diff:
+                vec_q_diff = d
             if d > max_q_diff:
                 max_q_diff = d
             if d == 0:
@@ -195,28 +260,28 @@ def main() -> int:
             dec_matches += 1
 
         y = int(g["label"])
+        sc_val = float(r["score"])
         pred = bool(r["anomaly"])
         labels.append(y)
-        scores.append(float(r["score"]))
-        if pred and y == 1:
-            tp += 1
-        elif pred and y == 0:
-            fp += 1
-        elif not pred and y == 0:
-            tn += 1
-        else:
-            fn += 1
+        scores.append(sc_val)
+        preds.append(pred)
+
+        if "scenario_id" in g:
+            sc_id = int(g["scenario_id"])
+            if "sc" in r and int(r["sc"]) != sc_id:
+                sc_mismatch += 1
+            bucket = by_sc_raw.setdefault(sc_id, {"labels": [], "scores": [], "preds": [], "max_q_diff": 0})
+            bucket["labels"].append(y)
+            bucket["scores"].append(sc_val)
+            bucket["preds"].append(pred)
+            bucket["max_q_diff"] = max(bucket["max_q_diff"], vec_q_diff)
 
         fc, ic = int(r["feat_cyc"]), int(r["inf_cyc"])
         feat_cycs.append(fc)
         inf_cycs.append(ic)
         tot_cycs.append(fc + ic)
 
-    prec = tp / (tp + fp) if (tp + fp) else 0.0
-    rec = tp / (tp + fn) if (tp + fn) else 0.0
-    f1 = 2 * prec * rec / (prec + rec) if (prec + rec) else 0.0
-    fpr = fp / (fp + tn) if (fp + tn) else 0.0
-    auc = roc_auc(labels, scores) if labels else 0.0
+    det = summarize_group(labels, scores, preds)
 
     cpu_hz = int(boot["cpu_hz"]) if boot and boot.get("cpu_hz") else 168_000_000
     feat_avg = statistics.fmean(feat_cycs) if feat_cycs else 0.0
@@ -228,10 +293,35 @@ def main() -> int:
         {"name": "summary_ok", "ok": bool(summary and summary.get("done") is True and summary.get("errors", 1) == 0)},
         {"name": "complete_count", "value": len(rows), "limit": n_expected, "ok": len(missing) == 0 and len(rows) == n_expected},
         {"name": "no_invalid_lines", "value": invalid, "limit": 0, "ok": invalid == 0},
+        {"name": "scenario_id_match", "value": sc_mismatch, "limit": 0, "ok": sc_mismatch == 0},
         {"name": "max_q_out_diff", "value": max_q_diff, "limit": args.max_q_diff, "ok": max_q_diff <= args.max_q_diff},
-        {"name": "f1", "value": f1, "limit": args.min_f1, "ok": f1 >= args.min_f1},
-        {"name": "auc", "value": auc, "limit": args.min_auc, "ok": auc >= args.min_auc},
+        {"name": "f1", "value": det["f1"], "limit": args.min_f1, "ok": det["f1"] >= args.min_f1},
+        {"name": "auc", "value": det["auc"], "limit": args.min_auc, "ok": det["auc"] >= args.min_auc},
     ]
+
+    by_scenario = []
+    for sc_id in sorted(by_sc_raw.keys()):
+        spec = scenario_specs.get(sc_id, {"id": sc_id, "name": f"scenario_{sc_id}"})
+        b = by_sc_raw[sc_id]
+        sm = summarize_group(b["labels"], b["scores"], b["preds"])
+        sc_ok = True
+        if spec.get("min_f1") is not None:
+            ok_f1 = sm["f1"] >= float(spec["min_f1"])
+            checks.append({"name": f"sc:{spec['name']}:f1", "value": round(sm["f1"], 4), "limit": spec["min_f1"], "ok": ok_f1})
+            sc_ok = sc_ok and ok_f1
+        if spec.get("min_auc") is not None:
+            ok_auc = sm["auc"] >= float(spec["min_auc"])
+            checks.append({"name": f"sc:{spec['name']}:auc", "value": round(sm["auc"], 4), "limit": spec["min_auc"], "ok": ok_auc})
+            sc_ok = sc_ok and ok_auc
+        by_scenario.append({
+            "id": sc_id,
+            "name": spec["name"],
+            "domain": spec.get("domain"),
+            "snr_db": spec.get("snr_db"),
+            "max_q_out_diff": b["max_q_diff"],
+            "passed": sc_ok and b["max_q_diff"] <= args.max_q_diff,
+            **sm,
+        })
 
     baseline_info = None
     if args.baseline and args.baseline.exists():
@@ -261,10 +351,8 @@ def main() -> int:
             "max_score_diff": max_score_diff,
             "decision_match_rate": dec_matches / len(rows) if rows else 0.0,
         },
-        "detection": {
-            "f1": f1, "auc": auc, "precision": prec, "recall": rec, "fpr": fpr,
-            "tp": tp, "fp": fp, "tn": tn, "fn": fn,
-        },
+        "detection": det,
+        "by_scenario": by_scenario,
         "latency": {
             "cpu_hz": cpu_hz,
             "feat_cyc_avg": feat_avg,
@@ -295,7 +383,8 @@ def main() -> int:
         args.markdown.write_text(render_markdown(report, res_doc), encoding="utf-8")
 
     print(json.dumps({k: report[k] for k in ("n_received", "n_expected", "invalid_lines",
-                                              "golden_alignment", "detection", "latency", "checks", "passed")},
+                                              "golden_alignment", "detection", "by_scenario",
+                                              "latency", "checks", "passed")},
                      indent=2, ensure_ascii=False))
     return 0 if report["passed"] else 1
 

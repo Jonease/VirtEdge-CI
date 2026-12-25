@@ -25,7 +25,7 @@ Should Complete INT8 Bearing Anomaly Inference Over UART
     Start Emulation
 
     Wait For Line On Uart     "boot":true.*"rc":\\[0,0\\]  treatAsRegex=true  timeout=10
-    Wait For Line On Uart     "done":true.*"n":200.*"errors":0  treatAsRegex=true  timeout=120
+    Wait For Line On Uart     "done":true.*"n":[1-9][0-9]*.*"errors":0  treatAsRegex=true  timeout=120
 
     ${instr}=                 Execute Command  cpu ExecutedInstructions
     Log To Console            Executed instructions: ${instr.strip()}

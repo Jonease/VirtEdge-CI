@@ -61,7 +61,9 @@ def main() -> int:
 
     sz = run_size(args.elf, args.size_bin)
     syms = symbol_sizes(args.elf, args.nm_bin)
-    tv_bytes = syms.get("g_test_vectors", 0) + syms.get("g_test_labels", 0)
+    tv_bytes = (syms.get("g_test_vectors", 0)
+                + syms.get("g_test_labels", 0)
+                + syms.get("g_test_scenarios", 0))
     model_bytes = syms.get("g_model_data", 0)
     flash_fw = sz["flash_total"] - tv_bytes
     arena_used, arena_size = read_boot_arena(args.uart_log)

@@ -17,7 +17,7 @@ def main() -> int:
     ap.add_argument("--mqtt-host", default="localhost")
     ap.add_argument("--mqtt-port", type=int, default=1883)
     ap.add_argument("--device", default="virtedge-01")
-    ap.add_argument("--expected", type=int, default=200)
+    ap.add_argument("--expected", type=int, default=0, help="期望推理条数；0 表示从 boot.n 自动读取")
     ap.add_argument("--timeout", type=float, default=120.0)
     ap.add_argument("--ready-file", help="订阅就绪后创建该文件，用于同步启动 bridge")
     args = ap.parse_args()
@@ -25,6 +25,7 @@ def main() -> int:
     prefix = f"virtedge/{args.device}"
     seen_seqs: set[int] = set()
     got_boot = False
+    expected_n: int | None = args.expected if args.expected > 0 else None
     got_summary = False
     summary_time: float | None = None
     summary_msg: dict | None = None
@@ -41,7 +42,7 @@ def main() -> int:
                 f.write("ready\n")
 
     def on_message(c, userdata, msg):
-        nonlocal got_boot, got_summary, summary_time, summary_msg
+        nonlocal got_boot, expected_n, got_summary, summary_time, summary_msg
         kind = msg.topic.removeprefix(prefix + "/")
         if kind == "status":
             return
@@ -51,13 +52,15 @@ def main() -> int:
             return
         if kind == "boot":
             got_boot = True
+            if expected_n is None and isinstance(data.get("n"), int) and data["n"] > 0:
+                expected_n = data["n"]
         elif kind == "inference" and "seq" in data:
             seen_seqs.add(int(data["seq"]))
         elif kind == "summary":
             got_summary = True
             summary_time = time.monotonic()
             summary_msg = data
-        if got_summary and len(seen_seqs) >= args.expected:
+        if got_summary and expected_n is not None and len(seen_seqs) >= expected_n:
             done_evt.set()
 
     client.on_connect = on_connect
@@ -76,13 +79,19 @@ def main() -> int:
     client.loop_stop()
     client.disconnect()
 
-    ok = got_boot and got_summary and len(seen_seqs) == args.expected and (summary_msg or {}).get("errors", 1) == 0
+    ok = (
+        got_boot
+        and got_summary
+        and expected_n is not None
+        and len(seen_seqs) == expected_n
+        and (summary_msg or {}).get("errors", 1) == 0
+    )
     result = {
         "device": args.device,
         "boot_received": got_boot,
         "summary_received": got_summary,
         "inference_received": len(seen_seqs),
-        "inference_expected": args.expected,
+        "inference_expected": expected_n,
         "passed": ok,
     }
     print(json.dumps(result, indent=2))

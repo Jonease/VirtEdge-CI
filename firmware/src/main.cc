@@ -97,14 +97,15 @@ int main(void) {
     if (c_inf > max_inf) max_inf = c_inf;
     if (c_feat > max_feat) max_feat = c_feat;
     const int label = g_test_labels[i];
+    const int sc = g_test_scenarios[i];
     if (res.anomaly) label ? ++tp : ++fp;
     else label ? ++fn : ++tn;
 
     char score_s[32];
     fmt_f6(score_s, sizeof(score_s), res.score);
     int n = snprintf(s_line, sizeof(s_line),
-                     "{\"seq\":%d,\"label\":%d,\"score\":%s,\"anomaly\":%s,\"feat_cyc\":%lu,\"inf_cyc\":%lu,\"q_out\":[",
-                     i, label, score_s, res.anomaly ? "true" : "false",
+                     "{\"seq\":%d,\"sc\":%d,\"label\":%d,\"score\":%s,\"anomaly\":%s,\"feat_cyc\":%lu,\"inf_cyc\":%lu,\"q_out\":[",
+                     i, sc, label, score_s, res.anomaly ? "true" : "false",
                      (unsigned long)c_feat, (unsigned long)c_inf);
     n += append_i8(s_line + n, sizeof(s_line) - n, res.q_out, FEAT_DIM);
     n += snprintf(s_line + n, sizeof(s_line) - n, "]}\r\n");

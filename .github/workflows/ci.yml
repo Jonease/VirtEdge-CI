@@ -103,7 +103,7 @@ jobs:
           rm -f build/sub_ready
           python3 tools/verify_e2e_mqtt.py \
             --mqtt-host localhost --mqtt-port 1883 \
-            --device ci-test --expected 200 \
+            --device ci-test --expected 0 \
             --ready-file build/sub_ready \
             > build/e2e_mqtt.json &
           SUB_PID=$!

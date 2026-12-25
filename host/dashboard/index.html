@@ -99,7 +99,7 @@
 
     table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-family: ui-monospace, monospace; }
     th, td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: right; }
-    th:first-child, td:first-child, th:nth-child(4), td:nth-child(4) { text-align: left; }
+    th:first-child, td:first-child, th:nth-child(2), td:nth-child(2), th:nth-child(5), td:nth-child(5) { text-align: left; }
     th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--panel); }
     .table-wrap { max-height: 260px; overflow-y: auto; margin-top: 8px; }
     .tag {
@@ -184,6 +184,7 @@
           <thead>
             <tr>
               <th>序号</th>
+              <th>场景</th>
               <th>标签</th>
               <th>分数</th>
               <th>判定</th>
@@ -199,7 +200,8 @@
   </main>
 
   <script>
-    const MAX_POINTS = 200;
+    const MAX_POINTS = 300;
+    const SCENARIO_LABELS = ["0-2hp clean", "3hp clean", "3hp 5dB", "3hp 0dB", "3hp -3dB"];
     let client = null;
     let state = resetState();
 
@@ -355,8 +357,10 @@
       const tbody = document.getElementById("event-body");
       const tr = document.createElement("tr");
       const totalUs = (((msg.feat_cyc || 0) + (msg.inf_cyc || 0)) * 1e6 / state.cpuHz).toFixed(1);
+      const scText = msg.sc != null ? (SCENARIO_LABELS[msg.sc] || `#${msg.sc}`) : "—";
       tr.innerHTML = `
         <td>#${msg.seq}</td>
+        <td>${scText}</td>
         <td>${msg.label === 1 ? "故障" : "正常"}</td>
         <td>${Number(msg.score).toFixed(4)}</td>
         <td><span class="tag ${msg.anomaly ? "anom" : "norm"}">${msg.anomaly ? "ANOMALY" : "NORMAL"}</span></td>
