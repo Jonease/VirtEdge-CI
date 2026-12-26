@@ -177,3 +177,14 @@ python3 tools/verify_cross_dataset_hil.py \
 python3 tools/verify_cross_dataset_hil.py \
   --dataset xjtu --data ~/data/xjtu --work-dir /tmp/hil_xjtu --out training/artifacts/hil_xjtu.json
 ```
+
+## 许可证与第三方声明
+
+- **本项目源码**：采用 [MIT License](LICENSE) 开源。
+- **构建时拉取的第三方固件依赖**（`firmware/scripts/fetch_deps.sh`，不随本仓库源码分发）：[TensorFlow Lite Micro](https://github.com/tensorflow/tflite-micro)（含 CMSIS-NN）、[ARM CMSIS-DSP](https://github.com/ARM-software/CMSIS-DSP) 与 [STMicroelectronics cmsis_device_f4](https://github.com/STMicroelectronics/cmsis_device_f4) 均采用 **Apache License 2.0**；仿真工具 [Renode](https://renode.io/) 采用 BSD-3-Clause。
+- **公开轴承数据集**：本仓库**不包含任何原始公开数据集文件**，仅保留默认 CWRU 派生量化测试向量（`firmware/model/test_vectors.c`，源自 Case Western Reserve University 公开学术数据）及各数据集脱敏评估汇总指标（`training/artifacts/*.json`）。外部复现所需数据集均受其原发布方许可约束：
+  - **CWRU**：Case Western Reserve University Bearing Data Center（学术公开数据）；
+  - **UORED-VAFCLS**：Sehri, Dumond & Bouchard (*Data in Brief* 49:109327, 2023)，**CC BY 4.0**；
+  - **XJTU-SY**：西安交通大学 / 昇阳科技（Wang et al., *IEEE Trans. Reliability* 2020），未声明再分发许可，本仓库严禁入库其原始波形；
+  - **NASA IMS**：NASA Prognostics Data Repository / IMS Center（公开科研数据）；
+  - **Paderborn KAt**：Lessmeier et al. (PHME 2016)，**CC BY-NC 4.0**（非商业署名，本仓库仅含数据加载适配器代码）。
