@@ -1,0 +1,93 @@
+{
+  "dataset": "xjtu",
+  "fold": 0,
+  "eval_rc": 0,
+  "resources": {
+    "flash_firmware_bytes": 62132,
+    "model_bytes": 9376,
+    "ram_total_bytes": 27808,
+    "arena_used_bytes": 2260,
+    "arena_size_bytes": 4096,
+    "passed": true
+  },
+  "golden_alignment": {
+    "max_q_out_diff": 0,
+    "q_out_exact_rate": 1.0,
+    "max_score_diff": 8.956146240635121e-06,
+    "decision_match_rate": 1.0
+  },
+  "detection": {
+    "n": 120,
+    "f1": 0.846153846153846,
+    "auc": 0.9994444444444445,
+    "precision": 1.0,
+    "recall": 0.7333333333333333,
+    "fpr": 0.0,
+    "tp": 44,
+    "fp": 0,
+    "tn": 60,
+    "fn": 16,
+    "norm_p50": 0.2120805,
+    "fault_p05": 0.87491235
+  },
+  "by_scenario": [
+    {
+      "id": 0,
+      "name": "xjtu_cross_bearing_clean",
+      "domain": "slot_1",
+      "snr_db": null,
+      "max_q_out_diff": 0,
+      "passed": true,
+      "n": 60,
+      "f1": 0.888888888888889,
+      "auc": 1.0,
+      "precision": 1.0,
+      "recall": 0.8,
+      "fpr": 0.0,
+      "tp": 24,
+      "fp": 0,
+      "tn": 30,
+      "fn": 6,
+      "norm_p50": 0.421135,
+      "fault_p05": 0.9050735000000001
+    },
+    {
+      "id": 1,
+      "name": "xjtu_cross_bearing_snr5db",
+      "domain": "slot_1",
+      "snr_db": 5,
+      "max_q_out_diff": 0,
+      "passed": true,
+      "n": 60,
+      "f1": 0.8,
+      "auc": 1.0,
+      "precision": 1.0,
+      "recall": 0.6666666666666666,
+      "fpr": 0.0,
+      "tp": 20,
+      "fp": 0,
+      "tn": 30,
+      "fn": 10,
+      "norm_p50": 0.124949,
+      "fault_p05": 0.85472625
+    }
+  ],
+  "latency": {
+    "cpu_hz": 168000000,
+    "feat_cyc_avg": 80647.875,
+    "feat_cyc_p95": 80661.0,
+    "feat_cyc_max": 80682,
+    "feat_us_avg": 480.046875,
+    "inf_cyc_avg": 18610.55,
+    "inf_cyc_p95": 18627.0,
+    "inf_cyc_max": 18627,
+    "inf_us_avg": 110.77708333333334,
+    "total_cyc_avg": 99258.425,
+    "total_cyc_p95": 99288.0,
+    "total_cyc_max": 99288,
+    "total_us_avg": 590.8239583333333,
+    "note": "estimated from Renode functional simulation; use for regression tracking"
+  },
+  "n_received": 120,
+  "n_expected": 120
+}

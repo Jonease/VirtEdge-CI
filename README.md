@@ -30,57 +30,71 @@ Renode STM32F407VG ──► CMSIS-DSP 1024 点 RFFT (36 维特征) ──► TF
 
 | 目录 / 文件 | 说明 |
 |---|---|
-| `training/` | CWRU 数据下载与统一 12 kHz 下采样（`cwru.py`）、36 维特征提取参考实现（`features.py`）、跨负载噪声增强训练与 LOLO 无监督阈值标定（`train.py`），以及入库的模型、指标与 golden（`artifacts/`） |
+| `training/` | 多数据集零泄漏加载器（`datasets/`：CWRU、UORED-VAFCLS、XJTU-SY、NASA IMS、Paderborn KAt 适配器）、36 维特征提取参考实现（`features.py`）、7 模型基线与体积估算（`baselines.py`）、对比与 5 维消融套件（`benchmark.py`）、跨负载/跨轴承 INT8 训练与导出（`train.py`），以及入库产物（`artifacts/`，含 `benchmark_results.json` 与 `hil_{uored,xjtu}.json`） |
 | `firmware/` | STM32F407VG 裸机固件（CMake + `arm-none-eabi-gcc`）：寄存器级 USART2 收发与 DWT/SysTick 周期计数、CMSIS-DSP 1024 点 RFFT、TFLM + CMSIS-NN INT8 推理、零堆 JSON 输出、UART RX CRC-16 二进制流式循环（可选 `-DVE_SKIP_SELFTEST=ON` 跳过内置自测） |
 | `renode/` | Renode 平台配置（`virtedge.repl`）、仿真启动脚本（`virtedge.resc`）和 Robot Framework HIL 测试（`virtedge.robot`） |
 | `host/` | 二进制帧协议（`protocol.py`）、双向串口↔MQTT 桥接（`bridge.py`）、实时振动推流与流控（`streamer.py`）、同源 HTTP/MQTT 看板服务（`dashboard_server.py`）、实时看板（`dashboard/index.html`）、Mosquitto 配置（`mosquitto.conf`）与一键编排（`docker-compose.yml`） |
-| `tools/` | Flash/RAM/Arena 门限检查（`check_resources.py`）、Golden 对齐与分场景评估（`evaluate.py`）、基线 Δ 对比报告生成（`render_report.py`）、自测与流式端到端 MQTT 校验（`verify_e2e_mqtt.py`、`verify_e2e_stream.py`）与性能基线（`baseline.json`） |
-| `tests/` | `pytest` 单元测试与门禁负向测试：验证 `>1 LSB` 漂移、周期退化、分场景 F1 跌落、Flash/RAM/Arena 超限、CRC-16 错帧与串口协议异常均能可靠拦截 |
-| `docs/` | 看板真实运行截图（`dashboard_live.png`） |
+| `tools/` | Flash/RAM/Arena 门限检查（`check_resources.py`）、Golden 对齐与分场景评估（`evaluate.py`）、基线 Δ 对比报告生成（`render_report.py`）、跨数据集临时目录虚拟 HIL 验证器（`verify_cross_dataset_hil.py`）、对比/消融绘图脚本（`plot_benchmarks.py`）、自测与流式端到端 MQTT 校验（`verify_e2e_mqtt.py`、`verify_e2e_stream.py`）与性能基线（`baseline.json`） |
+| `tests/` | `pytest` 单元测试与门禁负向测试（43 项）：覆盖多数据集零泄漏切分、Paderborn `.mat` 解析、ADC 尺度不变性、`>1 LSB` 漂移、周期退化、分场景 F1 跌落、Flash/RAM/Arena 超限、CRC-16 错帧与串口协议异常 |
+| `docs/` | 看板真实运行截图（`dashboard_live.png`）、完整多数据集对比与消融实验报告（[`benchmark_report.md`](docs/benchmark_report.md)）及 5 张高清图表（`figures/`） |
 | `.github/workflows/` | 自动虚拟 HIL CI（`ci.yml`，含 `pytest`、双向流式 E2E、Job Summary 与 PR 基线 Δ 幂等评论）与手动重新训练工作流（`train.yml`） |
 
 ## 评估协议与关键发现
 
-为了避免 CWRU 同分布评测“过于干净”掩盖真实部署风险，训练与评测遵循严格的无泄漏、100% 无监督设定：
+为了避免单数据集同分布评测“过于干净”掩盖真实部署风险，训练与评测遵循严格的无泄漏、100% 无监督设定（完整多数据集协议与审计细节见 [`docs/benchmark_report.md`](docs/benchmark_report.md)）：
 
-1. **统一采样率与防泄漏切分**：CWRU 正常基线数据仅有 48 kHz 采样，统一选用 48 kHz 驱动端正常与故障数据并抗混叠下采样到 12 kHz；正常数据按时间顺序切分，避免滑窗重叠泄漏。
+1. **统一采样率与防泄漏切分**：全部数据集经零相位多相抗混叠下采样至 12 kHz；CWRU 正常数据按时间顺序切分（`[0:75%]` 训练 / `[75%:88%]` 早停 / `[88%:100%]` 同域测试），`ref_rms`（`0.0636 g`）与 LOLO 标定均严格排除 `[88%:100%]` 测试尾段与未见 `3 hp`。
 2. **跨负载域泛化（0–2 hp → 未见 3 hp）**：训练、特征归一化、INT8 校准与阈值标定仅使用 `0 / 1 / 2 hp` 正常数据；`3 hp` 正常（`100.mat`）与全部 9 类 `3 hp` 故障完全留出作为未见工况测试集。
-3. **固定底噪 SNR 压力测试**：环境白噪声功率以 `0–2 hp` 正常基线 RMS（`0.0636 g`）为参考，对正常与故障窗口叠加相同强度的背景底噪（避免按各自窗口 RMS 加噪导致故障能量被人为放大）。
-4. **噪声增强 + LOLO 阈值标定**：
-   - 若仅用干净 `0–2 hp` 正常数据训练并取同域验证集 99 分位作阈值，在未见 `3 hp` 负载上虽能区分正常与故障（AUC = 1.0），但域偏移会导致误报率（FPR）飙升至接近 100%；
-   - 改为仅在 `0–2 hp` 正常训练集上引入环境噪声（15/10/5 dB）与 ±12% 幅值扰动增强，并在 `{0, 1, 2} hp` 内做 3 折 **Leave-One-Load-Out (LOLO)** INT8 交叉验证取 99 分位标定阈值（`3.0958`，全程零 `3 hp`、零故障标签），跨负载误报率即降至 0%。
+3. **固定底噪 SNR 压力测试**：环境白噪声功率以 `0–2 hp` 训练正常基线 RMS（`0.0636 g`）为参考，对正常与故障窗口叠加相同强度的背景底噪（避免按各自窗口 RMS 加噪导致故障能量被人为放大）。
+4. **噪声增强 + 跨折无监督阈值标定**：
+   - 同域验证 `q99` 在未见 `3 hp` 负载上虽能区分故障（AUC = 1.0），但域偏移会导致误报率（FPR）飙升至 `93.6%–100%`；
+   - 引入环境噪声（15/10/5 dB）与 ±12% 幅值扰动增强，并在 `{0, 1, 2} hp` 内做 3 折 **Leave-One-Load-Out (LOLO)** 标定 INT8 阈值（`3.2189`，全程零 `3 hp`、零故障标签），跨负载误报率即降至 `0.00%`；
+   - 在跨多只实体轴承（UORED-VAFCLS / XJTU-SY）上，受控消融进一步证实**稳健分折中位 LOBO `q95`** 可抵御个别高基线离群轴承，将 XJTU 5 折部署 F1 由 `0.330` 跃升至 `0.765`（真实 STM32 HIL 实测由 `0.125` 跃升至 `0.8462`）。
 
-### 离线全量跨负载 3 hp 噪声压力曲线（float32 vs INT8，N = 1,303）
+### 离线全量跨负载 3 hp 噪声压力曲线（去泄漏重训，float32 vs INT8，N = 1,303）
 
 | 3 hp 环境底噪 SNR | float32 AUC | float32 F1 / FPR | INT8 AUC | INT8 F1 / FPR | INT8 正常中位分 / 故障 5% 分 |
 |---|---:|---:|---:|---:|---:|
-| clean | 1.0000 | 1.0000 / 0.00% | 1.0000 | 1.0000 / 0.00% | 0.76 / 13.25 |
-| 15 dB | 1.0000 | 1.0000 / 0.00% | 1.0000 | 1.0000 / 0.00% | 0.65 / 10.83 |
-| 10 dB | 1.0000 | 1.0000 / 0.00% | 1.0000 | 1.0000 / 0.00% | 0.57 / 9.11 |
-| 5 dB | 1.0000 | 1.0000 / 0.00% | 1.0000 | 1.0000 / 0.00% | 0.47 / 7.08 |
-| 0 dB | 1.0000 | 0.9910 / 0.00% | 1.0000 | 0.9995 / 0.00% | 0.59 / 5.87 |
-| -3 dB | 1.0000 | 0.9539 / 0.00% | 1.0000 | 0.9995 / 0.42% | 1.73 / 6.66 |
-| -6 dB | 0.9921 | 0.8751 / 0.00% | 1.0000 | 0.9004 / 100.0% | 4.87 / 9.15 |
-| -9 dB | 0.8945 | 0.8823 / 28.8% | 0.9993 | 0.9004 / 100.0% | 10.34 / 14.01 |
+| clean | 1.0000 | 1.0000 / 0.00% | 1.0000 | 1.0000 / 0.00% | 0.81 / 13.37 |
+| 15 dB | 1.0000 | 1.0000 / 0.00% | 1.0000 | 1.0000 / 0.00% | 0.68 / 10.62 |
+| 10 dB | 1.0000 | 1.0000 / 0.00% | 1.0000 | 1.0000 / 0.00% | 0.61 / 8.84 |
+| 5 dB | 1.0000 | 1.0000 / 0.00% | 1.0000 | 1.0000 / 0.00% | 0.48 / 6.62 |
+| 0 dB | 1.0000 | 0.9483 / 0.00% | 1.0000 | 0.9991 / 0.00% | 0.69 / 5.83 |
+| -3 dB | 0.9998 | 0.8821 / 0.00% | 1.0000 | 1.0000 / 0.00% | 1.95 / 6.85 |
+| -6 dB | 0.9837 | 0.9196 / 0.42% | 1.0000 | 0.9004 / 100.0% | 5.26 / 9.99 |
+| -9 dB | 0.9150 | 0.9079 / 90.7% | 0.9998 | 0.9004 / 100.0% | 11.19 / 15.41 |
 
-> **量化边界观察**：在 `clean` 至 `-3 dB` 范围内 INT8 与 float32 表现一致；到 `-6 dB` 以下时，强环境噪声使正常窗口的标准化特征超出 INT8 输入动态范围（`[-4.59, +5.77]`）发生饱和截断，导致 INT8 误报率比 float32 更早抬升（`-6 dB` 起触顶），清晰划出了当前 INT8 模型与阈值的有效抗噪工作区间（≥ -3 dB）。
+> **量化边界观察**：在 `clean` 至 `-3 dB` 范围内 INT8 保持 `AUC = 1.0000 / FPR = 0.00%`；到 `-6 dB` 以下时，强环境噪声使正常窗口的标准化特征超出 INT8 输入动态范围（`[-4.59, +5.77]`）发生饱和截断，清晰划出了当前 INT8 模型与阈值的有效抗噪工作区间（≥ -3 dB）。
+
+## 多数据集对比试验与消融总览（4 数据集 × 7 模型）
+
+为验证方法在真实自然退化、跨实体轴承与跨工况下的可信度，项目在 **CWRU**、**UORED-VAFCLS**（20 只独立轴承，CC BY 4.0）、**XJTU-SY**（15 只全寿命加速退化轴承 × 3 工况）与 **NASA IMS**（3 组 100% 非加速自然工业失效）上统一评估了 7 种无监督检测器（另有已就绪并通过单元测试的 **Paderborn KAt** 适配器），并执行了 5 维受控消融（详见 **[`docs/benchmark_report.md`](docs/benchmark_report.md)**）：
+
+| 模型 | 体积 / MACs | CWRU 3hp 0dB<br>AUC / F1 / FPR | UORED 5-Fold CB<br>AUC / 400N / FPR | XJTU 5-Fold CB<br>AUC / 0dB AUC / F1 | XJTU 3-Fold LOCO<br>AUC / q99 F1 / FPR | NASA IMS LORO<br>pAUC@0.1 / F1 / 自然失效捕获 | 5 基准均值<br>AUC / F1 |
+|---|---:|---|---|---|---|---|---|
+| `Time-4D` | 0.08 KB / 20 | 1.000 / 0.996 / 3.8% | 0.761 / 0.829 / 10.7% | 0.956 / 0.956 / 0.896 | 0.959 / 0.912 / 2.8% | 0.710 / 0.396 / 3/4 *(漏 Set3 B3)* | 0.887 / **0.783** |
+| `PCA-6` | 0.98 KB / 432 | 1.000 / 0.985 / 0.0% | 0.758 / 0.806 / 9.1% | 0.945 / 0.967 / 0.785 | 0.941 / 0.865 / 8.7% | 0.664 / 0.482 / 3/4 *(漏 Set1 B3)* | 0.865 / 0.703 |
+| `Mahalanobis-36` | 5.20 KB / 1,332 | 1.000 / 1.000 / 0.0% | 0.740 / 0.776 / 14.0% | 0.949 / 0.965 / 0.782 | 0.954 / 0.818 / 1.2% | 0.719 / 0.531 / — | 0.872 / 0.720 |
+| `IForest-100` *(超预算)* | **156.8 KB** / 800 | 0.963 / 0.900 / **100%** | 0.696 / 0.701 / 9.0% | **0.984** / 0.950 / **0.918** | **0.984** / **0.940** / 1.4% | 0.583 / **0.085** *(几乎失效)* | 0.858 / 0.608 |
+| `OC-SVM(RBF)` *(非SIMD)* | 35.4 KB / **8,820** | 1.000 / 0.900 / **100%** | **0.848** / **0.870** / 11.6% | 0.971 / 0.960 / 0.875 | 0.967 / **0.000** / 0.0% | 0.729 / 0.392 / — | **0.895** / 0.687 |
+| `AE-FP32` | 10.0 KB / 2,448 | 1.000 / 0.980 / 0.0% | 0.808 / 0.841 / **4.7%** | 0.918 / 0.969 / 0.706 | 0.925 / 0.793 / 2.2% | 0.683 / 0.489 / — | 0.870 / 0.685 |
+| **`AE-INT8` (部署)** | **9.2 KB / 2,448** | **1.000 / 1.000 / 0.0%** | **0.809 / 0.843 / 4.7%** | 0.927 / **0.969** / 0.765 | 0.953 / **0.925 / 2.7%** | **0.730 / 0.533 / 4/4 (0%早报, 11–91h)** | **0.885 / 0.718** |
+
+![多数据集对比结果](docs/figures/fig1_multi_dataset_comparison.png)
+
+![边缘部署帕累托权衡](docs/figures/fig5_mcu_pareto_efficiency.png)
 
 ## 虚拟 HIL 实测结果（STM32F407VG @ Renode 1.15.3）
 
-固件内置 5 场景 × 60 条平衡测试向量（共 300 条，9 类故障分层抽样），完成后自动进入 UART RX 实时流式模式，每次 CI 在 Renode 中无头跑完两阶段验证：
+仓库默认固件内置 CWRU 5 场景 × 60 条平衡测试向量（共 300 条，9 类故障分层抽样），完成后自动进入 UART RX 实时流式模式；同时使用 [`tools/verify_cross_dataset_hil.py`](tools/verify_cross_dataset_hil.py) 在独立临时目录零改动固件源码验证了 **UORED-VAFCLS** 与 **XJTU-SY** 跨轴承模型（原始波形不入库，严守许可证合规）：
 
-| 指标 | 实测值 | 门限 |
-|---|---:|---:|
-| 固件本体 Flash（双模式代码 + TFLM + CMSIS-DSP + 9.3 KB 模型，不含测试向量） | 62,084 B (~60.6 KB) | ≤ 256 KB |
-| 总 Flash（含 615.0 KB 300 条测试向量） | 677,084 B (~661.2 KB) | ≤ 1 MB |
-| 总 RAM（data + bss，含 8 KB 栈、4 KB Arena、2 KB RX 帧缓冲） | 27,808 B (~27.2 KB) | ≤ 64 KB |
-| TFLM Tensor Arena 实占 | 2,260 / 4,096 B | ≤ 8 KB |
-| MCU vs Python Golden `q_out` 最大绝对误差（300 × 36 = 10,800 输出） | **0 LSB**（100% 逐位一致） | ≤ 1 LSB |
-| 虚拟 MCU 分场景表现（`in_domain_clean` / `3hp clean` / `5 dB` / `0 dB` / `-3 dB`） | F1 = 1.00 / 1.00 / 1.00 / 1.00 / 0.9836（全部 AUC = 1.00） | 分场景门限全绿 |
-| UART RX 双向流式验证（前导杂字节重同步 + CRC 错帧拦截 + 10 帧实时 3 hp 推理） | CRC 拦截 ✓ · 10/10 到达 · 最大偏差 **0 LSB** | ≤ 1 LSB |
-| 平均特征提取 / INT8 推理周期（Renode SysTick @ 168 MHz 估算） | 80,647 cyc (≈480 µs) / 18,610 cyc (≈111 µs) | 相对基线 ≤ +10% |
+| 实测数据集（未见测试域） | 固件本体 Flash | INT8 模型 | 总 RAM / Arena | Golden `q_out` 最大误差 | 平均特征 / 推理周期（168 MHz 估算） | 虚拟 MCU 实测检测表现 | 门禁 |
+|---|---:|---:|---:|---:|---:|---|:-:|
+| **CWRU**（默认 CI，3 hp + SNR，300 窗） | 62,164 B | 9,392 B | 27,808 B / 2,260 B | **0 LSB**（100%，10,800 输出） | 80,649 cyc (≈480 µs) / 18,609 cyc (≈111 µs) | 5 场景全部 `F1 = 1.0000 / AUC = 1.0000 / FPR = 0%`；双向流式 10/10 **0 LSB**、CRC 错帧拦截 ✓ | **PASS** |
+| **UORED-VAFCLS**（Fold 0 跨轴承，120 窗） | 62,132 B | 9,376 B | 27,808 B / 2,260 B | **0 LSB**（100%，4,320 输出） | 80,650 cyc (≈480 µs) / 18,608 cyc (≈111 µs) | Clean: `AUC = 0.8933 / F1 = 0.7368`；5 dB: `AUC = 0.9144 / FPR = 0%` | **PASS** |
+| **XJTU-SY**（Fold 0 跨轴承，120 窗） | 62,132 B | 9,376 B | 27,808 B / 2,260 B | **0 LSB**（100%，4,320 输出） | 80,648 cyc (≈480 µs) / 18,611 cyc (≈111 µs) | Clean: `AUC = 1.0000 / F1 = 0.8889 / FPR = 0%`；5 dB: `AUC = 1.0000 / F1 = 0.8000 / FPR = 0%` | **PASS** |
 
-> Renode 为功能级仿真而非周期精确模型，周期数用于版本间性能回归监控，按 168 MHz 换算的微秒仅供参考。
+> 门限：固件本体 Flash ≤ 256 KB、总 Flash ≤ 1 MB（默认 CWRU 含 300 向量总 Flash `677,164 B`）、RAM ≤ 64 KB、Arena ≤ 8 KB、Golden ≤ 1 LSB、周期相对基线 ≤ +10%。Renode 为功能级仿真而非周期精确模型，周期数用于版本间性能回归监控。
 
 ## 快速开始
 
@@ -101,8 +115,8 @@ cmake --build firmware/build -j
 ### 2. 运行门禁单测、虚拟 HIL 测试与基线对比报告
 
 ```bash
-# 运行 34 个正向/负向门禁与协议单测（无需 ARM 工具链与 TensorFlow）
-pytest -v tests/
+# 运行全部 43 项正向/负向门禁、协议与多数据集零泄漏切分单测（无需 ARM 工具链与 TensorFlow）
+python3 -m pytest -v tests/
 
 mkdir -p build
 renode-test -r build/robot renode/virtedge.robot
@@ -137,11 +151,26 @@ cd host && docker compose up
 
 浏览器打开 `http://localhost:8080`（默认自动适配同源 `/api/state`，纯静态托管时直连 `ws://localhost:9001`）。虚拟 STM32F407 跑完 300 窗自测后自动切换到 `UART RX 流式就绪`，即可在页面顶部实时切换 **自动巡检 / 正常 (3 hp) / 注入故障 (3 hp)** 与 **环境底噪 SNR**，观察虚拟 MCU 实时推理曲线跨越 LOLO 阈值线。
 
-### 4. 重新训练与导出模型（可选）
+### 4. 重新训练、复现多数据集对比试验与跨数据集 HIL（可选）
 
-模型产物已入库（`training/artifacts/` 与 `firmware/model/`），日常构建和 CI 无需训练。如需重新训练：
+默认 CWRU 模型产物与多数据集汇总指标已入库（`training/artifacts/` 与 `firmware/model/`），日常构建和 CI 无需训练。如需复现：
 
 ```bash
 pip install -r training/requirements.txt
+
+# 重新训练默认 CWRU 去泄漏模型
 python3 training/train.py --data ~/data/cwru --download
+
+# 运行 4 数据集 × 7 模型对比与 5 维消融并重绘图表
+python3 training/benchmark.py \
+  --cwru ~/data/cwru --uored ~/data/uored --xjtu ~/data/xjtu --ims ~/data/ims \
+  --stage all --out training/artifacts/benchmark_results.json
+python3 tools/plot_benchmarks.py \
+  --input training/artifacts/benchmark_results.json --out-dir docs/figures
+
+# 在独立临时目录验证 UORED / XJTU 跨轴承 STM32F407VG 虚拟 HIL（不改动仓库固件）
+python3 tools/verify_cross_dataset_hil.py \
+  --dataset uored --data ~/data/uored --work-dir /tmp/hil_uored --out training/artifacts/hil_uored.json
+python3 tools/verify_cross_dataset_hil.py \
+  --dataset xjtu --data ~/data/xjtu --work-dir /tmp/hil_xjtu --out training/artifacts/hil_xjtu.json
 ```

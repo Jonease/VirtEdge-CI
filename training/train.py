@@ -1,16 +1,20 @@
-"""训练 + INT8 量化 + 跨负载与加噪压力评估 + 固件产物导出。
+"""训练 + INT8 量化 + 跨负载/跨轴承与加噪压力评估 + 固件产物导出。
 
 评估协议（严格无泄漏、100% 无监督）：
-  - 训练与归一化：仅使用 0/1/2 hp 正常数据（按时间顺序切分前 75% 训练、中间 13% 早停验证、
-    后 12% 同域测试），并对训练正常窗口做环境噪声（15/10/5 dB）与 ±12% 幅值扰动增强。
-  - 阈值标定：在训练负载 {0, 1, 2} hp 上做 3 折 Leave-One-Load-Out (LOLO) INT8 交叉验证，
-    取未见训练负载正常样本 INT8 重构误差的 99 分位作为部署阈值（全程不接触 3 hp 及任何故障标签）。
-  - 跨工况测试：3 hp 正常（100.mat）与全部 9 类 3 hp 故障完全留出，在 clean 以及
-    15 / 10 / 5 / 0 / -3 / -6 / -9 dB 环境白噪声下对比 float32 与 INT8 指标。
-    （环境噪声功率以 0–2 hp 正常基线 RMS 为基准，正常与故障窗口叠加同一底噪，避免作弊。）
+  - CWRU（默认仓库固件与 CI 目标）：
+      * 先按时间顺序严格切分 0/1/2 hp 正常信号：前 75% 训练 / 75–88% 早停验证 / 后 12% 同域测试；
+      * 加噪参考基线 ref_rms 仅基于训练段 [0:75%] 计算（修复原版本用整段计算的泄漏）；
+      * 3 折 Leave-One-Load-Out (LOLO) 阈值标定仅使用 [0:88%]（每折训练用另两负载 [0:75%]、
+        早停用另两负载 [75%:88%]、留出打分用留出负载 [0:88%]），绝不触碰后 12% 同域测试段与 3 hp；
+      * 3 hp 正常（100.mat）与全部 9 类 3 hp 故障完全留出作未见工况测试。
+  - UORED-VAFCLS / XJTU-SY（扩展多数据集导出，用于跨轴承虚拟 HIL 实测）：
+      * 严格按独立轴承整只划分（训练轴承 / 验证轴承 / 留出测试轴承两两零交集）；
+      * 4 折 Leave-One-Bearing-Out (LOBO) 标定无监督 INT8 阈值；
+      * 支持 --out-art / --out-fw 导出到独立目录，避免无正式许可证数据集波形误入库。
 
 用法：
     python training/train.py --data ~/data/cwru [--download]
+    python training/train.py --dataset uored --data ~/data/uored --out-art /tmp/hil_uored/art --out-fw /tmp/hil_uored/fw
 """
 from __future__ import annotations
 
@@ -18,70 +22,64 @@ import argparse
 import json
 import os
 import pathlib
+import sys
 
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
 import numpy as np
 import tensorflow as tf
-from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
 
-import cwru
-import features as F
+_TRAINING_DIR = pathlib.Path(__file__).resolve().parent
+if str(_TRAINING_DIR) not in sys.path:
+    sys.path.insert(0, str(_TRAINING_DIR))
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-ART = ROOT / "training" / "artifacts"
-FW_MODEL = ROOT / "firmware" / "model"
+import baselines as B  # noqa: E402
+import cwru  # noqa: E402
+import features as F  # noqa: E402
+import metrics_util as M  # noqa: E402
+from datasets import base as ds_base, cwru_ds, uored as uored_ds, xjtu as xjtu_ds  # noqa: E402
+
+ROOT = _TRAINING_DIR.parent
+DEFAULT_ART = ROOT / "training" / "artifacts"
+DEFAULT_FW_MODEL = ROOT / "firmware" / "model"
 
 SEED = 20261225
-Z_CLAMP = np.float32(16.0)
+Z_CLAMP = B.Z_CLAMP
 THRESHOLD_QUANTILE = 0.99
-TRAIN_LOADS = (0, 1, 2)
-TEST_LOAD = 3
+TRAIN_LOADS = cwru_ds.TRAIN_LOADS
+TEST_LOAD = cwru_ds.TEST_LOAD
 AUG_SNRS = (15, 10, 5)
 AUG_GAIN_JITTER = 0.12
 EVAL_SNRS: tuple[int | None, ...] = (None, 15, 10, 5, 0, -3, -6, -9)
 
 # 嵌入虚拟 MCU 的多场景测试套件：5 场景 × 60 条（正常 30 + 故障 30）= 300 条
 MCU_SCENARIOS = [
-    {"id": 0, "name": "in_domain_clean",       "domain": "0-2hp", "snr_db": None, "min_f1": 0.95, "min_auc": 0.98},
-    {"id": 1, "name": "cross_load_3hp_clean",  "domain": "3hp",   "snr_db": None, "min_f1": 0.95, "min_auc": 0.98},
-    {"id": 2, "name": "cross_load_3hp_snr5db", "domain": "3hp",   "snr_db": 5,    "min_f1": 0.90, "min_auc": 0.95},
-    {"id": 3, "name": "cross_load_3hp_snr0db", "domain": "3hp",   "snr_db": 0,    "min_f1": 0.85, "min_auc": 0.95},
-    {"id": 4, "name": "cross_load_3hp_snr-3db","domain": "3hp",   "snr_db": -3,   "min_f1": None, "min_auc": 0.95},
+    {"id": 0, "name": "in_domain_clean",        "domain": "0-2hp", "snr_db": None, "min_f1": 0.95, "min_auc": 0.98},
+    {"id": 1, "name": "cross_load_3hp_clean",   "domain": "3hp",   "snr_db": None, "min_f1": 0.95, "min_auc": 0.98},
+    {"id": 2, "name": "cross_load_3hp_snr5db",  "domain": "3hp",   "snr_db": 5,    "min_f1": 0.90, "min_auc": 0.95},
+    {"id": 3, "name": "cross_load_3hp_snr0db",  "domain": "3hp",   "snr_db": 0,    "min_f1": 0.85, "min_auc": 0.95},
+    {"id": 4, "name": "cross_load_3hp_snr-3db", "domain": "3hp",   "snr_db": -3,   "min_f1": None, "min_auc": 0.95},
 ]
 N_PER_CLASS_PER_SCENARIO = 30
 
-
-# ----------------------------------------------------------------------------- 数据与噪声
-def load_splits(data_dir: pathlib.Path):
-    norm_by_load: dict[int, np.ndarray] = {}
-    id_faults, id_meta = [], []
-    cl_faults, cl_meta = [], []
-    max_abs = 0.0
-
-    for num, (cls, dia, load) in sorted(cwru.FILES.items()):
-        sig = cwru.load_signal(data_dir, num)
-        max_abs = max(max_abs, float(np.abs(sig).max()))
-        if cls == "normal":
-            norm_by_load[load] = sig
-        else:
-            w = F.windows(sig, 1024)
-            meta = [(num, cls, dia, load)] * len(w)
-            if load == TEST_LOAD:
-                cl_faults.append(w)
-                cl_meta.extend(meta)
-            else:
-                id_faults.append(w)
-                id_meta.extend(meta)
-
-    ref_rms = float(np.mean([np.sqrt(np.mean(norm_by_load[l].astype(np.float64) ** 2)) for l in TRAIN_LOADS]))
-    print(f"max |signal|={max_abs:.2f} g (ADC ±16 g), ref_normal_rms(0-2hp)={ref_rms:.4f} g")
-    return norm_by_load, np.concatenate(id_faults), id_meta, np.concatenate(cl_faults), cl_meta, ref_rms
+# 复用 baselines 中的量化/推理核心以保持全局唯一事实源
+build_model = B.build_ae
+quantize = B.quantize_ae
+Int8Runner = B.Int8Runner
+float_scores = B.ae_float_scores
+compute_metrics = M.compute_metrics
 
 
-def apply_env(w_f: np.ndarray, ref_rms: float, snr_db: int | None,
-              rng: np.random.Generator | None = None, gain_jitter: float = 0.0) -> np.ndarray:
-    """在浮点振动窗口上施加幅值扰动与固定底噪（以正常基线 RMS 为参考），再模拟 ADC 量化到 int16。"""
+# ----------------------------------------------------------------------------- 噪声增强与特征提取
+def apply_env(
+    w_f: np.ndarray,
+    ref_rms: float,
+    snr_db: int | None,
+    rng: np.random.Generator | None = None,
+    gain_jitter: float = 0.0,
+    adc_range: float = 16.0,
+) -> np.ndarray:
+    """在浮点振动窗口上施加幅值扰动与固定底噪（以训练正常基线 RMS 为参考），再模拟 ADC 量化到 int16。"""
     w = w_f.copy()
     if gain_jitter > 0.0:
         assert rng is not None
@@ -91,148 +89,107 @@ def apply_env(w_f: np.ndarray, ref_rms: float, snr_db: int | None,
         assert rng is not None
         sigma = ref_rms * (10.0 ** (-snr_db / 20.0))
         w = w + rng.normal(0.0, sigma, size=w.shape).astype(np.float32)
-    return F.to_int16(w)
+    return F.to_int16(w, adc_range=adc_range)
 
 
 def featurize_int16(w_q: np.ndarray) -> np.ndarray:
     return np.stack([F.extract(x) for x in w_q]).astype(np.float32)
 
 
-def make_augmented_features(w_f: np.ndarray, ref_rms: float, rng: np.random.Generator) -> np.ndarray:
+def make_augmented_features(
+    w_f: np.ndarray,
+    ref_rms: float,
+    rng: np.random.Generator,
+    *,
+    aug_snrs: tuple[int, ...] = AUG_SNRS,
+    gain_jitter: float = AUG_GAIN_JITTER,
+    adc_range: float = 16.0,
+) -> np.ndarray:
     """仅用于正常训练/验证窗口：干净 + 轻度幅值扰动 + 多档环境噪声。"""
-    parts = [
-        featurize_int16(apply_env(w_f, ref_rms, None)),
-        featurize_int16(apply_env(w_f, ref_rms, None, rng, AUG_GAIN_JITTER)),
-    ]
-    for snr in AUG_SNRS:
-        parts.append(featurize_int16(apply_env(w_f, ref_rms, snr, rng, AUG_GAIN_JITTER)))
+    parts = [featurize_int16(apply_env(w_f, ref_rms, None, adc_range=adc_range))]
+    if gain_jitter > 0.0:
+        parts.append(featurize_int16(apply_env(w_f, ref_rms, None, rng, gain_jitter, adc_range=adc_range)))
+    for snr in aug_snrs:
+        parts.append(featurize_int16(apply_env(w_f, ref_rms, snr, rng, gain_jitter, adc_range=adc_range)))
     return np.concatenate(parts)
 
 
-# ----------------------------------------------------------------------------- 模型与量化
-def build_model() -> tf.keras.Model:
-    inp = tf.keras.Input(shape=(F.N_FEATURES,), name="features")
-    x = tf.keras.layers.Dense(24, activation="relu")(inp)
-    x = tf.keras.layers.Dense(12, activation="relu")(x)
-    x = tf.keras.layers.Dense(6, activation="relu", name="bottleneck")(x)
-    x = tf.keras.layers.Dense(12, activation="relu")(x)
-    x = tf.keras.layers.Dense(24, activation="relu")(x)
-    out = tf.keras.layers.Dense(F.N_FEATURES, name="recon")(x)
-    return tf.keras.Model(inp, out, name="bearing_ae")
+# ----------------------------------------------------------------------------- 无泄漏 LOLO 阈值标定（CWRU）
+def calibrate_lolo_thresholds(
+    norm_train: dict[int, np.ndarray],
+    norm_val: dict[int, np.ndarray],
+    epochs: int,
+    *,
+    adc_range: float = 16.0,
+) -> tuple[float, float, dict]:
+    """严格无泄漏 3 折 LOLO 交叉验证（绝不触碰后 12% 同域测试段与 3 hp）：
 
-
-def quantize(model: tf.keras.Model, rep: np.ndarray) -> bytes:
-    # 代表数据集抽样最多 1000 条以保持转换速度且覆盖各增强分布
-    step = max(1, len(rep) // 1000)
-    sub = rep[::step]
-
-    def rep_ds():
-        for row in sub:
-            yield [row[None, :].astype(np.float32)]
-
-    conv = tf.lite.TFLiteConverter.from_keras_model(model)
-    conv.optimizations = [tf.lite.Optimize.DEFAULT]
-    conv.representative_dataset = rep_ds
-    conv.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
-    conv.inference_input_type = tf.int8
-    conv.inference_output_type = tf.int8
-    return conv.convert()
-
-
-class Int8Runner:
-    """严格复现固件中的量化与打分流程。"""
-
-    def __init__(self, tflite: bytes):
-        self.it = tf.lite.Interpreter(model_content=tflite)
-        self.it.allocate_tensors()
-        i, o = self.it.get_input_details()[0], self.it.get_output_details()[0]
-        self.i_idx, self.o_idx = i["index"], o["index"]
-        self.in_scale, self.in_zp = np.float32(i["quantization"][0]), int(i["quantization"][1])
-        self.out_scale, self.out_zp = np.float32(o["quantization"][0]), int(o["quantization"][1])
-
-    def quantize_input(self, z: np.ndarray) -> np.ndarray:
-        v = z / self.in_scale
-        r = np.sign(v) * np.floor(np.abs(v) + np.float32(0.5))  # 与 C lroundf 一致
-        return np.clip(r + self.in_zp, -128, 127).astype(np.int8)
-
-    def run(self, z: np.ndarray):
-        q_in = self.quantize_input(z)
-        self.it.set_tensor(self.i_idx, q_in[None, :])
-        self.it.invoke()
-        q_out = self.it.get_tensor(self.o_idx)[0].copy()
-        y = (q_out.astype(np.float32) - np.float32(self.out_zp)) * self.out_scale
-        zc = np.clip(z, -Z_CLAMP, Z_CLAMP)
-        d = zc - y
-        score = np.float32(np.mean(d * d, dtype=np.float32))
-        return q_in, q_out, score
-
-    def scores(self, Z: np.ndarray) -> np.ndarray:
-        return np.array([self.run(z)[2] for z in Z], dtype=np.float32)
-
-
-def float_scores(model: tf.keras.Model, Z: np.ndarray) -> np.ndarray:
-    rec = model.predict(Z, verbose=0)
-    return np.mean((np.clip(Z, -Z_CLAMP, Z_CLAMP) - rec) ** 2, axis=1).astype(np.float32)
-
-
-def compute_metrics(y: np.ndarray, s: np.ndarray, thr: float) -> dict:
-    p = (s > thr).astype(int)
-    n_neg = max(1, int((y == 0).sum()))
-    return {
-        "auc": float(roc_auc_score(y, s)),
-        "f1": float(f1_score(y, p, zero_division=0)),
-        "precision": float(precision_score(y, p, zero_division=0)),
-        "recall": float(recall_score(y, p, zero_division=0)),
-        "fpr": float(((p == 1) & (y == 0)).sum() / n_neg),
-        "norm_p50": float(np.median(s[y == 0])),
-        "norm_p99": float(np.quantile(s[y == 0], 0.99)),
-        "fault_p05": float(np.quantile(s[y == 1], 0.05)),
-        "n": int(len(y)),
-    }
-
-
-def calibrate_lolo_thresholds(norm_by_load: dict[int, np.ndarray], ref_rms: float, epochs: int) -> tuple[float, float, dict]:
-    """在训练负载 {0, 1, 2} hp 上做 3 折 LOLO 交叉验证，无监督标定跨负载 INT8 与 float 阈值。"""
+    每折留出负载 hold ∈ {0, 1, 2}：
+      - 仅用其余两负载的 [0:75%] 计算该折 ref_rms_fold、归一化统计量、代表集并训练；
+      - 用其余两负载的 [75%:88%] 做该折早停验证；
+      - 在留出负载 hold 的 [0:88%]（训练+验证段，严格排除 [88%:100%] 同域测试段）上打分。
+    """
     rng = np.random.default_rng(SEED + 101)
     int8_all, float_all = [], []
     folds = {}
     lolo_epochs = min(epochs, 120)
 
     for hold in TRAIN_LOADS:
-        tr_w = np.concatenate([F.windows(norm_by_load[l], 256) for l in TRAIN_LOADS if l != hold])
-        ho_w = F.windows(norm_by_load[hold], 512)
-        X_tr = make_augmented_features(tr_w, ref_rms, rng)
+        other_loads = [l for l in TRAIN_LOADS if l != hold]
+        ref_rms_fold = float(
+            np.mean([np.sqrt(np.mean(norm_train[l].astype(np.float64) ** 2)) for l in other_loads])
+        )
+        tr_w = np.concatenate([F.windows(norm_train[l], 256) for l in other_loads])
+        va_w = np.concatenate([F.windows(norm_val[l], 512) for l in other_loads])
+        # 留出折仅用 [0:75%] 与 [75%:88%]（分别开窗，避免拼接边界），绝不使用 [88%:100%]
+        ho_w = np.concatenate([F.windows(norm_train[hold], 512), F.windows(norm_val[hold], 512)])
+
+        X_tr = make_augmented_features(tr_w, ref_rms_fold, rng, adc_range=adc_range)
+        X_va = make_augmented_features(va_w, ref_rms_fold, rng, adc_range=adc_range)
         mu_f = X_tr.mean(axis=0).astype(np.float32)
         inv_f = (1.0 / (X_tr.std(axis=0) + 1e-6)).astype(np.float32)
         Z_tr = ((X_tr - mu_f) * inv_f).astype(np.float32)
+        Z_va = ((X_va - mu_f) * inv_f).astype(np.float32)
 
         X_ho = np.concatenate(
-            [featurize_int16(apply_env(ho_w, ref_rms, None))]
-            + [featurize_int16(apply_env(ho_w, ref_rms, snr, rng)) for snr in AUG_SNRS]
+            [featurize_int16(apply_env(ho_w, ref_rms_fold, None, adc_range=adc_range))]
+            + [featurize_int16(apply_env(ho_w, ref_rms_fold, snr, rng, adc_range=adc_range)) for snr in AUG_SNRS]
         )
         Z_ho = ((X_ho - mu_f) * inv_f).astype(np.float32)
 
         m = build_model()
         m.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss="mse")
-        m.fit(Z_tr, Z_tr, epochs=lolo_epochs, batch_size=64, verbose=0, shuffle=True)
+        m.fit(
+            Z_tr, Z_tr,
+            validation_data=(Z_va, Z_va),
+            epochs=lolo_epochs, batch_size=64, verbose=0, shuffle=True,
+            callbacks=[tf.keras.callbacks.EarlyStopping(patience=20, restore_best_weights=True)],
+        )
 
         sc_f = float_scores(m, Z_ho)
         sc_q = Int8Runner(quantize(m, Z_tr)).scores(Z_ho)
         float_all.append(sc_f)
         int8_all.append(sc_q)
         folds[f"hold_{hold}hp"] = {
+            "ref_rms_fold_g": ref_rms_fold,
+            "n_hold_windows": int(len(ho_w)),
             "int8_p50": float(np.median(sc_q)),
             "int8_p95": float(np.quantile(sc_q, 0.95)),
             "int8_p99": float(np.quantile(sc_q, 0.99)),
         }
-        print(f"LOLO hold={hold}hp: int8 p50={folds[f'hold_{hold}hp']['int8_p50']:.3f} "
+        print(f"LOLO hold={hold}hp (leak-free [:88%]): int8 p50={folds[f'hold_{hold}hp']['int8_p50']:.3f} "
               f"p99={folds[f'hold_{hold}hp']['int8_p99']:.3f}")
 
     thr_int8 = float(np.quantile(np.concatenate(int8_all), THRESHOLD_QUANTILE))
     thr_float = float(np.quantile(np.concatenate(float_all), THRESHOLD_QUANTILE))
     print(f"LOLO q{int(THRESHOLD_QUANTILE*100)} thresholds -> int8={thr_int8:.4f}, float={thr_float:.4f}")
-    return thr_int8, thr_float, {"method": "leave_one_load_out", "folds": folds,
-                                 "threshold_int8": thr_int8, "threshold_float": thr_float}
+    return thr_int8, thr_float, {
+        "method": "leave_one_load_out_leak_free",
+        "excludes_in_domain_test_tail": True,
+        "folds": folds,
+        "threshold_int8": thr_int8,
+        "threshold_float": thr_float,
+    }
 
 
 def stratified_fault_indices(meta: list[tuple], n_total: int, rng: np.random.Generator) -> np.ndarray:
@@ -241,10 +198,10 @@ def stratified_fault_indices(meta: list[tuple], n_total: int, rng: np.random.Gen
     for idx, (_, cls, dia, _) in enumerate(meta):
         groups.setdefault((cls, dia), []).append(idx)
     keys = sorted(groups.keys())
-    base, rem = divmod(n_total, len(keys))
+    base_n, rem = divmod(n_total, len(keys))
     picked = []
     for k_i, k in enumerate(keys):
-        take = base + (1 if k_i < rem else 0)
+        take = base_n + (1 if k_i < rem else 0)
         pool = groups[k]
         picked.extend(rng.choice(pool, size=min(take, len(pool)), replace=False).tolist())
     return np.sort(np.array(picked, dtype=int))
@@ -264,18 +221,28 @@ def f32(v) -> str:
     return s + "f"
 
 
-def export_c(tflite: bytes, mu, inv_sigma, runner: Int8Runner, thr: float,
-             vecs: np.ndarray, labels: np.ndarray, scenarios: np.ndarray):
-    FW_MODEL.mkdir(parents=True, exist_ok=True)
+def export_c(
+    fw_model_dir: pathlib.Path,
+    tflite: bytes,
+    mu,
+    inv_sigma,
+    runner: Int8Runner,
+    thr: float,
+    vecs: np.ndarray,
+    labels: np.ndarray,
+    scenarios: np.ndarray,
+    n_scenarios: int,
+):
+    fw_model_dir.mkdir(parents=True, exist_ok=True)
     hdr = "/* 由 training/train.py 自动生成，请勿手改。 */\n"
-    (FW_MODEL / "model_data.h").write_text(
+    (fw_model_dir / "model_data.h").write_text(
         hdr + "#pragma once\n\nextern const unsigned char g_model_data[];\nextern const unsigned int g_model_data_len;\n")
-    (FW_MODEL / "model_data.cc").write_text(
+    (fw_model_dir / "model_data.cc").write_text(
         hdr + '#include "model_data.h"\n\n'
         f"alignas(16) const unsigned char g_model_data[] = {{\n{c_array(tflite, 16, '0x{:02x}')}\n}};\n"
         f"const unsigned int g_model_data_len = {len(tflite)};\n")
 
-    (FW_MODEL / "model_config.h").write_text(
+    (fw_model_dir / "model_config.h").write_text(
         hdr + "#pragma once\n\n"
         f"#define VE_N_FEATURES {F.N_FEATURES}\n"
         f"#define VE_INPUT_SCALE {f32(runner.in_scale)}\n#define VE_INPUT_ZP {runner.in_zp}\n"
@@ -284,47 +251,59 @@ def export_c(tflite: bytes, mu, inv_sigma, runner: Int8Runner, thr: float,
         f"static const float VE_FEAT_MEAN[VE_N_FEATURES] = {{\n{c_array([f32(v) for v in mu], 6)}\n}};\n"
         f"static const float VE_FEAT_INV_STD[VE_N_FEATURES] = {{\n{c_array([f32(v) for v in inv_sigma], 6)}\n}};\n")
 
-    (FW_MODEL / "test_vectors.h").write_text(
+    (fw_model_dir / "test_vectors.h").write_text(
         hdr + "#pragma once\n#include <stdint.h>\n\n"
         f"#define VE_N_TEST_VECTORS {len(vecs)}\n#define VE_WINDOW {F.N}\n"
-        f"#define VE_N_SCENARIOS {len(MCU_SCENARIOS)}\n\n"
+        f"#define VE_N_SCENARIOS {n_scenarios}\n\n"
         "#ifdef __cplusplus\nextern \"C\" {\n#endif\n"
         "extern const int16_t g_test_vectors[VE_N_TEST_VECTORS][VE_WINDOW];\n"
         "extern const uint8_t g_test_labels[VE_N_TEST_VECTORS];\n"
         "extern const uint8_t g_test_scenarios[VE_N_TEST_VECTORS];\n"
         "#ifdef __cplusplus\n}\n#endif\n")
     rows = ",\n".join("  {" + ",".join(str(int(v)) for v in w) + "}" for w in vecs)
-    (FW_MODEL / "test_vectors.c").write_text(
+    (fw_model_dir / "test_vectors.c").write_text(
         hdr + '#include "test_vectors.h"\n\n'
         f"const int16_t g_test_vectors[VE_N_TEST_VECTORS][VE_WINDOW] = {{\n{rows}\n}};\n"
         f"const uint8_t g_test_labels[VE_N_TEST_VECTORS] = {{\n{c_array(labels, 32)}\n}};\n"
         f"const uint8_t g_test_scenarios[VE_N_TEST_VECTORS] = {{\n{c_array(scenarios, 32)}\n}};\n")
 
 
-# ----------------------------------------------------------------------------- 主流程
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--data", type=pathlib.Path, default=pathlib.Path("~/data/cwru").expanduser())
-    ap.add_argument("--download", action="store_true")
-    ap.add_argument("--epochs", type=int, default=250)
-    args = ap.parse_args()
+# ----------------------------------------------------------------------------- CWRU 完整流程
+def run_cwru(data_dir: pathlib.Path, art_dir: pathlib.Path, fw_dir: pathlib.Path, epochs: int, download: bool) -> None:
+    splits = cwru_ds.load_leak_free_splits(data_dir, download=download)
+    norm_train = splits["norm_train"]
+    norm_val = splits["norm_val"]
+    norm_id_test = splits["norm_id_test"]
+    norm_cl_test = splits["norm_cl_test"]
+    ref_rms = splits["ref_rms"]
 
-    tf.keras.utils.set_random_seed(SEED)
-    tf.config.experimental.enable_op_determinism()
+    id_faults_l, id_meta = [], []
+    for sig, meta in splits["id_fault_sigs"]:
+        w = F.windows(sig, 1024)
+        id_faults_l.append(w)
+        id_meta.extend([meta] * len(w))
+    id_faults = np.concatenate(id_faults_l)
 
-    if args.download:
-        cwru.download(args.data)
+    cl_faults_l, cl_meta = [], []
+    for sig, meta in splits["cl_fault_sigs"]:
+        w = F.windows(sig, 1024)
+        cl_faults_l.append(w)
+        cl_meta.extend([meta] * len(w))
+    cl_faults = np.concatenate(cl_faults_l)
 
-    norm_by_load, id_faults, id_meta, cl_faults, cl_meta, ref_rms = load_splits(args.data)
+    print(
+        f"[cwru] max |signal|={splits['adc_audit']['max_abs']:.2f} g (ADC ±16 g), "
+        f"ref_normal_rms(0-2hp train[:75%])={ref_rms:.4f} g"
+    )
 
-    # 1. LOLO 阈值标定（仅用 0/1/2 hp 正常数据）
-    thr_int8, thr_float, lolo_info = calibrate_lolo_thresholds(norm_by_load, ref_rms, args.epochs)
+    # 1. 严格无泄漏 LOLO 阈值标定（仅用 0/1/2 hp [0:88%]，绝不触碰 [88%:100%] 同域测试与 3 hp）
+    thr_int8, thr_float, lolo_info = calibrate_lolo_thresholds(norm_train, norm_val, epochs)
 
-    # 2. 按时间顺序切分 0/1/2 hp 正常数据（75% 训练 / 13% 早停验证 / 12% 同域测试）；3 hp 完整留出
-    tr_n = np.concatenate([F.windows(norm_by_load[l][:int(len(norm_by_load[l]) * 0.75)], 256) for l in TRAIN_LOADS])
-    va_n = np.concatenate([F.windows(norm_by_load[l][int(len(norm_by_load[l]) * 0.75):int(len(norm_by_load[l]) * 0.88)], 512) for l in TRAIN_LOADS])
-    id_n = np.concatenate([F.windows(norm_by_load[l][int(len(norm_by_load[l]) * 0.88):], 512) for l in TRAIN_LOADS])
-    cl_n = F.windows(norm_by_load[TEST_LOAD], 512)
+    # 2. 最终模型：训练用 [0:75%]，早停用 [75%:88%]，同域测试用 [88%:100%]，3 hp 完整留出
+    tr_n = np.concatenate([F.windows(norm_train[l], 256) for l in TRAIN_LOADS])
+    va_n = np.concatenate([F.windows(norm_val[l], 512) for l in TRAIN_LOADS])
+    id_n = np.concatenate([F.windows(norm_id_test[l], 512) for l in TRAIN_LOADS])
+    cl_n = F.windows(norm_cl_test, 512)
 
     rng = np.random.default_rng(SEED)
     X_tr = make_augmented_features(tr_n, ref_rms, rng)
@@ -336,13 +315,15 @@ def main() -> None:
 
     model = build_model()
     model.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss="mse")
-    model.fit(Z_tr, Z_tr, validation_data=(Z_va, Z_va),
-              epochs=args.epochs, batch_size=64, verbose=0, shuffle=True,
-              callbacks=[tf.keras.callbacks.EarlyStopping(patience=25, restore_best_weights=True)])
+    model.fit(
+        Z_tr, Z_tr, validation_data=(Z_va, Z_va),
+        epochs=epochs, batch_size=64, verbose=0, shuffle=True,
+        callbacks=[tf.keras.callbacks.EarlyStopping(patience=25, restore_best_weights=True)],
+    )
 
     tflite = quantize(model, Z_tr)
-    ART.mkdir(parents=True, exist_ok=True)
-    (ART / "model.tflite").write_bytes(tflite)
+    art_dir.mkdir(parents=True, exist_ok=True)
+    (art_dir / "model.tflite").write_bytes(tflite)
     runner = Int8Runner(tflite)
 
     # 3. 全量评估：同域 clean + 跨负载 3 hp 多档 SNR 压力曲线（float32 vs INT8）
@@ -415,11 +396,14 @@ def main() -> None:
         mcu_by_scenario[sc["name"]] = compute_metrics(labels[idx].astype(int), g_scores[idx], thr_int8)
 
     out = {
+        "dataset": "cwru",
         "seed": SEED,
         "protocol": {
             "train_loads_hp": list(TRAIN_LOADS),
             "held_out_test_load_hp": TEST_LOAD,
             "ref_normal_rms_g": ref_rms,
+            "ref_rms_source": "0-2hp_train_first_75pct_only",
+            "lolo_leak_free": True,
             "aug_snrs_db": list(AUG_SNRS),
             "aug_gain_jitter": AUG_GAIN_JITTER,
             "threshold_quantile": THRESHOLD_QUANTILE,
@@ -447,21 +431,208 @@ def main() -> None:
             "out_scale": float(runner.out_scale), "out_zp": runner.out_zp,
         },
     }
-    (ART / "metrics.json").write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n")
-    (ART / "golden.json").write_text(json.dumps({
+    (art_dir / "metrics.json").write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n")
+    (art_dir / "golden.json").write_text(json.dumps({
         "threshold": thr_int8,
         "scenarios": MCU_SCENARIOS,
         "vectors": golden,
     }))
-    export_c(tflite, mu, inv_sigma, runner, thr_int8, vecs, labels, scenarios)
+    export_c(fw_dir, tflite, mu, inv_sigma, runner, thr_int8, vecs, labels, scenarios, len(MCU_SCENARIOS))
 
-    print("\n=== Cross-load 3 hp SNR sweep (INT8) ===")
+    print("\n=== Cross-load 3 hp SNR sweep (INT8, leak-free) ===")
     for k, v in snr_sweep.items():
         m = v["int8"]
-        print(f"  {k:6s} | AUC={m['auc']:.4f} F1={m['f1']:.4f} P={m['precision']:.4f} R={m['recall']:.4f} FPR={m['fpr']:.4f}")
+        print(f"  {k:6s} | AUC={m['auc']:.4f} pAUC01={m['pauc_01']:.4f} F1={m['f1']:.4f} "
+              f"P={m['precision']:.4f} R={m['recall']:.4f} FPR={m['fpr']:.4f}")
     print("\n=== MCU 300-vector suite (INT8) ===")
     for name, m in mcu_by_scenario.items():
         print(f"  {name:24s} | AUC={m['auc']:.4f} F1={m['f1']:.4f} P={m['precision']:.4f} R={m['recall']:.4f} FPR={m['fpr']:.4f}")
+
+
+# ----------------------------------------------------------------------------- 跨轴承数据集导出（用于 STM32 虚拟 HIL 验证）
+def run_cross_bearing_hil_export(
+    dataset: str,
+    data_dir: pathlib.Path,
+    art_dir: pathlib.Path,
+    fw_dir: pathlib.Path,
+    epochs: int,
+    fold_idx: int = 0,
+    adc_range: float | None = None,
+) -> None:
+    """为 XJTU-SY 或 UORED-VAFCLS 导出跨轴承 INT8 模型与 120 窗虚拟 HIL 验证向量。"""
+    rng = np.random.default_rng(SEED)
+    if dataset == "xjtu":
+        adc_r = adc_range or 64.0
+        folds = xjtu_ds.build_cross_bearing_folds()
+        fold = folds[fold_idx]
+        b_dirs = xjtu_ds.find_bearing_dirs(data_dir)
+        sigs_h: dict[str, list[np.ndarray]] = {}
+        sigs_f: dict[str, list[np.ndarray]] = {}
+        for info in xjtu_ds.BEARINGS:
+            d = b_dirs[info.bearing_id]
+            h_idx = xjtu_ds.healthy_file_indices(info.expected_files, rule="fixed15")
+            sigs_h[info.bearing_id] = [xjtu_ds.load_csv_12k(d / f"{i}.csv") for i in h_idx]
+            if info.bearing_id in fold["test_bearings"]:
+                f_idx = xjtu_ds.fault_file_indices(info.expected_files)
+                sigs_f[info.bearing_id] = [xjtu_ds.load_csv_12k(d / f"{i}.csv") for i in f_idx]
+        scenarios_spec = [
+            {"id": 0, "name": "xjtu_cross_bearing_clean", "domain": fold["fold_id"], "snr_db": None, "min_f1": 0.70, "min_auc": 0.85},
+            {"id": 1, "name": "xjtu_cross_bearing_snr5db", "domain": fold["fold_id"], "snr_db": 5, "min_f1": None, "min_auc": 0.80},
+        ]
+    elif dataset == "uored":
+        adc_r = adc_range or 256.0
+        folds = uored_ds.build_cross_bearing_folds()
+        fold = folds[fold_idx]
+        fmap = uored_ds.find_files(data_dir)
+        sigs_h = {}
+        sigs_f = {}
+        for b in uored_ds.BEARINGS:
+            sigs_h[b.bearing_id] = [uored_ds.load_signal_12k(fmap[b.healthy_stem])]
+            if b.bearing_id in fold["test_bearings"]:
+                sigs_f[b.bearing_id] = [
+                    uored_ds.load_signal_12k(fmap[b.developing_stem]),
+                    uored_ds.load_signal_12k(fmap[b.faulty_stem]),
+                ]
+        scenarios_spec = [
+            {"id": 0, "name": "uored_cross_bearing_clean", "domain": fold["fold_id"], "snr_db": None, "min_f1": None, "min_auc": 0.75},
+            {"id": 1, "name": "uored_cross_bearing_snr5db", "domain": fold["fold_id"], "snr_db": 5, "min_f1": None, "min_auc": 0.70},
+        ]
+    else:
+        raise ValueError(f"unsupported HIL export dataset: {dataset}")
+
+    def collect_w(bearing_ids: list[str], src: dict[str, list[np.ndarray]], hop: int) -> np.ndarray:
+        parts = [F.windows(s, hop) for b in bearing_ids for s in src[b]]
+        return np.concatenate([p for p in parts if len(p) > 0])
+
+    # 4 折稳健分折中位 LOBO q95 无监督阈值标定（仅用训练+验证轴承，抵御跨轴承极端基线漂移）
+    int8_lobo = []
+    cal_epochs = min(epochs, 70)
+    for g_idx, hold_grp in enumerate(fold["lobo_groups"]):
+        other_b = [b for j, grp in enumerate(fold["lobo_groups"]) if j != g_idx for b in grp]
+        tr_w = collect_w(other_b, sigs_h, 1024)
+        ho_w = collect_w(hold_grp, sigs_h, 1024)
+        ref_f = float(np.sqrt(np.mean(tr_w.astype(np.float64) ** 2)))
+        X_tr = make_augmented_features(tr_w, ref_f, rng, adc_range=adc_r)
+        mu_f = X_tr.mean(axis=0).astype(np.float32)
+        inv_f = (1.0 / (X_tr.std(axis=0) + 1e-6)).astype(np.float32)
+        Z_tr = ((X_tr - mu_f) * inv_f).astype(np.float32)
+        X_ho = featurize_int16(apply_env(ho_w, ref_f, None, adc_range=adc_r))
+        Z_ho = ((X_ho - mu_f) * inv_f).astype(np.float32)
+        m = build_model()
+        m.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss="mse", steps_per_execution=16)
+        m.fit(Z_tr, Z_tr, epochs=cal_epochs, batch_size=256, verbose=0, shuffle=True)
+        int8_lobo.append(Int8Runner(quantize(m, Z_tr)).scores(Z_ho))
+        tf.keras.backend.clear_session()
+    thr_int8 = float(np.median([np.quantile(sc, 0.95) for sc in int8_lobo]))
+
+    tr_w = collect_w(fold["train_bearings"], sigs_h, 1024)
+    va_w = collect_w(fold["val_bearings"], sigs_h, 1024)
+    ref_rms = float(np.sqrt(np.mean(tr_w.astype(np.float64) ** 2)))
+    X_tr = make_augmented_features(tr_w, ref_rms, rng, adc_range=adc_r)
+    X_va = make_augmented_features(va_w, ref_rms, rng, adc_range=adc_r)
+    mu = X_tr.mean(axis=0).astype(np.float32)
+    inv_sigma = (1.0 / (X_tr.std(axis=0) + 1e-6)).astype(np.float32)
+    Z_tr = ((X_tr - mu) * inv_sigma).astype(np.float32)
+    Z_va = ((X_va - mu) * inv_sigma).astype(np.float32)
+
+    model = build_model()
+    model.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss="mse", steps_per_execution=16)
+    model.fit(
+        Z_tr, Z_tr, validation_data=(Z_va, Z_va),
+        epochs=epochs, batch_size=256, verbose=0, shuffle=True,
+        callbacks=[tf.keras.callbacks.EarlyStopping(patience=20, restore_best_weights=True)],
+    )
+    tflite = quantize(model, Z_tr)
+    art_dir.mkdir(parents=True, exist_ok=True)
+    (art_dir / "model.tflite").write_bytes(tflite)
+    runner = Int8Runner(tflite)
+
+    te_n = collect_w(fold["test_bearings"], sigs_h, 512)
+    te_f = collect_w(fold["test_bearings"], sigs_f, 512)
+
+    vec_parts, lab_parts, sc_parts = [], [], []
+    n_per = 30
+    for sc in scenarios_spec:
+        ni = np.linspace(0, len(te_n) - 1, n_per).round().astype(int)
+        fi = np.linspace(0, len(te_f) - 1, n_per).round().astype(int)
+        qn = apply_env(te_n[ni], ref_rms, sc["snr_db"], rng, adc_range=adc_r)
+        qf = apply_env(te_f[fi], ref_rms, sc["snr_db"], rng, adc_range=adc_r)
+        vec_parts.append(np.concatenate([qn, qf]))
+        lab_parts.append(np.array([0] * len(qn) + [1] * len(qf), dtype=np.uint8))
+        sc_parts.append(np.full(len(qn) + len(qf), sc["id"], dtype=np.uint8))
+
+    vecs = np.concatenate(vec_parts)
+    labels = np.concatenate(lab_parts)
+    scenarios = np.concatenate(sc_parts)
+    order = rng.permutation(len(vecs))
+    vecs, labels, scenarios = vecs[order], labels[order], scenarios[order]
+
+    golden = []
+    for i, (w, lab, sc_id) in enumerate(zip(vecs, labels, scenarios)):
+        f = F.extract(w)
+        z = ((f - mu) * inv_sigma).astype(np.float32)
+        q_in, q_out, score = runner.run(z)
+        golden.append({
+            "seq": i,
+            "scenario_id": int(sc_id),
+            "scenario": scenarios_spec[int(sc_id)]["name"],
+            "label": int(lab),
+            "features": [float(v) for v in f],
+            "q_in": q_in.tolist(),
+            "q_out": q_out.tolist(),
+            "score": float(score),
+            "anomaly": bool(score > thr_int8),
+        })
+
+    (art_dir / "golden.json").write_text(json.dumps({
+        "dataset": dataset,
+        "adc_range": adc_r,
+        "threshold": thr_int8,
+        "scenarios": scenarios_spec,
+        "vectors": golden,
+    }))
+    export_c(fw_dir, tflite, mu, inv_sigma, runner, thr_int8, vecs, labels, scenarios, len(scenarios_spec))
+    g_scores = np.array([g["score"] for g in golden])
+    ov = compute_metrics(labels.astype(int), g_scores, thr_int8)
+    print(f"[{dataset}] HIL export ready -> {fw_dir} | thr={thr_int8:.4f} | "
+          f"AUC={ov['auc']:.4f} F1={ov['f1']:.4f} R={ov['recall']:.4f} FPR={ov['fpr']:.4f}")
+
+
+# ----------------------------------------------------------------------------- 主入口
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dataset", choices=("cwru", "xjtu", "uored"), default="cwru")
+    ap.add_argument("--data", type=pathlib.Path, default=pathlib.Path("~/data/cwru").expanduser())
+    ap.add_argument("--download", action="store_true")
+    ap.add_argument("--epochs", type=int, default=250)
+    ap.add_argument("--fold", type=int, default=0, help="跨轴承 HIL 导出折号（仅 xjtu / uored）")
+    ap.add_argument("--adc-range", type=float, default=None, help="覆盖 ADC 满量程（默认 CWRU=16, XJTU=64, UORED=256）")
+    ap.add_argument("--out-art", type=pathlib.Path, default=DEFAULT_ART)
+    ap.add_argument("--out-fw", type=pathlib.Path, default=DEFAULT_FW_MODEL)
+    ap.add_argument("--allow-unlicensed-export", action="store_true",
+                    help="允许将未查明开源许可证的数据集波形写入默认 firmware/model/ 目录")
+    args = ap.parse_args()
+
+    if (
+        args.dataset == "xjtu"
+        and args.out_fw.resolve() == DEFAULT_FW_MODEL.resolve()
+        and not args.allow_unlicensed_export
+    ):
+        raise SystemExit(
+            "安全拦截：XJTU-SY 未查到正式开源许可证，禁止直接覆盖仓库 firmware/model/test_vectors.c；"
+            "请通过 --out-fw /tmp/... 导出到临时目录，或显式传入 --allow-unlicensed-export。"
+        )
+
+    tf.keras.utils.set_random_seed(SEED)
+    tf.config.experimental.enable_op_determinism()
+
+    if args.dataset == "cwru":
+        run_cwru(args.data, args.out_art, args.out_fw, args.epochs, args.download)
+    else:
+        run_cross_bearing_hil_export(
+            args.dataset, args.data, args.out_art, args.out_fw, args.epochs,
+            fold_idx=args.fold, adc_range=args.adc_range,
+        )
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 import protocol  # noqa: E402
 
-REF_NORMAL_RMS_G = 0.063648574  # 与 training/train.py 0-2 hp 正常基线 RMS 一致
+REF_NORMAL_RMS_G = 0.063550637  # 与 training/train.py 0-2 hp 训练段[:75%]正常基线 RMS 一致
 ADC_LSB_PER_G = 2048.0          # 与 firmware/src/features.h FEAT_ADC_SCALE 一致
 
 SNR_TO_SC = {None: 1, 15: 1, 10: 1, 5: 2, 0: 3, -3: 4, -6: 4}

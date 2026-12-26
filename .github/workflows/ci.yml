@@ -37,6 +37,7 @@ jobs:
       - name: Install Python test & bridge dependencies
         run: |
           python3 -m pip install -q -r host/requirements.txt \
+            numpy scipy scikit-learn \
             pytest robotframework==6.1 robotframework-retryfailed==0.2.0 psutil pyyaml pillow
 
       - name: Run unit & negative-gate tests (pytest)

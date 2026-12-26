@@ -33,8 +33,8 @@ for cls, d, nums in [
 
 def _valid(path: pathlib.Path) -> bool:
     try:
-        scipy.io.loadmat(path, variable_names=[])
-        return True
+        mat = scipy.io.loadmat(path)
+        return any(k.endswith("_DE_time") for k in mat)
     except Exception:
         return False
 
@@ -47,7 +47,11 @@ def download(data_dir: pathlib.Path, retries: int = 4) -> None:
             if path.exists() and _valid(path):
                 break
             print(f"downloading {num}.mat (attempt {attempt + 1})")
-            urllib.request.urlretrieve(BASE_URL.format(num=num), path)
+            try:
+                urllib.request.urlretrieve(BASE_URL.format(num=num), path)
+            except Exception as exc:
+                print(f"  download {num}.mat failed ({exc}), retrying...")
+                path.unlink(missing_ok=True)
             time.sleep(1.0)
         else:
             raise RuntimeError(f"failed to download valid {num}.mat")

@@ -23,9 +23,10 @@ _n = np.arange(N, dtype=np.float64)
 HANN = (0.5 - 0.5 * np.cos(2.0 * np.pi * _n / N)).astype(np.float32)
 
 
-def to_int16(x: np.ndarray) -> np.ndarray:
-    """模拟 ADC：g -> int16（饱和）。"""
-    q = np.round(x / ADC_SCALE)
+def to_int16(x: np.ndarray, adc_range: float = 16.0) -> np.ndarray:
+    """模拟 ADC：物理加速度 -> int16（满量程 ±adc_range，默认 ±16 g 即 1/2048 g/LSB）。"""
+    scale = np.float32(adc_range / 32768.0)
+    q = np.round(np.asarray(x, dtype=np.float32) / scale)
     return np.clip(q, -32768, 32767).astype(np.int16)
 
 
