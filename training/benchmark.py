@@ -1155,6 +1155,7 @@ def main() -> None:
     )
 
     for st in stages:
+        t_st = time.time()
         if st == "cwru":
             part = run_cwru_benchmark(args.cwru, ae_epochs=args.ae_epochs, cal_epochs=args.cal_epochs)
         elif st == "uored":
@@ -1200,16 +1201,22 @@ def main() -> None:
             part = run_ablations(args.cwru, args.uored, args.xjtu, ae_epochs=args.ae_epochs, cal_epochs=args.cal_epochs, part="rule")
         else:
             raise ValueError(st)
+        part["stage_elapsed_sec"] = round(time.time() - t_st, 1)
         p_path = args.parts_dir / f"{st}.json"
         p_path.write_text(json.dumps(part, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        print(f"  [saved checkpoint] {p_path}")
+        print(f"  [saved checkpoint] {p_path} ({part['stage_elapsed_sec']:.1f}s)")
 
     if args.stage in ("all", "merge"):
+        stage_secs: dict[str, float] = {}
+
         def _load(name: str) -> dict:
             p = args.parts_dir / f"{name}.json"
             if not p.exists():
                 raise FileNotFoundError(f"missing benchmark stage checkpoint: {p}")
-            return json.loads(p.read_text(encoding="utf-8"))
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if "stage_elapsed_sec" in data:
+                stage_secs[name] = float(data.pop("stage_elapsed_sec"))
+            return data
 
         if (args.parts_dir / "xjtu.json").exists():
             xjtu_merged = _load("xjtu")
@@ -1224,19 +1231,24 @@ def main() -> None:
             for sub in ("abl_p1", "abl_adc", "abl_feat", "abl_bn", "abl_rule"):
                 abl_merged.update(_load(sub))
 
+        cwru_d = _load("cwru")
+        uored_d = _load("uored")
+        ims_d = _load("ims")
+        total_sec = round(sum(stage_secs.values()), 1) if stage_secs else round(time.time() - t_all, 1)
         results: dict[str, Any] = {
             "seed": SEED,
             "model_order": list(MODEL_ORDER),
-            "cwru": _load("cwru"),
-            "uored": _load("uored"),
+            "cwru": cwru_d,
+            "uored": uored_d,
             "xjtu": xjtu_merged,
-            "ims": _load("ims"),
+            "ims": ims_d,
             "ablations": abl_merged,
-            "elapsed_sec": round(time.time() - t_all, 1),
+            "stage_elapsed_sec": stage_secs,
+            "elapsed_sec": total_sec,
         }
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        print(f"\n=== ALL BENCHMARKS MERGED -> {args.out} ===")
+        print(f"\n=== ALL BENCHMARKS MERGED -> {args.out} (elapsed={total_sec}s) ===")
 
 
 if __name__ == "__main__":

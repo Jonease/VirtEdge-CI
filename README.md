@@ -91,10 +91,13 @@ Renode STM32F407VG ──► CMSIS-DSP 1024 点 RFFT (36 维特征) ──► TF
 | 实测数据集（未见测试域） | 固件本体 Flash | INT8 模型 | 总 RAM / Arena | Golden `q_out` 最大误差 | 平均特征 / 推理周期（168 MHz 估算） | 虚拟 MCU 实测检测表现 | 门禁 |
 |---|---:|---:|---:|---:|---:|---|:-:|
 | **CWRU**（默认 CI，3 hp + SNR，300 窗） | 62,164 B | 9,392 B | 27,808 B / 2,260 B | **0 LSB**（100%，10,800 输出） | 80,649 cyc (≈480 µs) / 18,609 cyc (≈111 µs) | 5 场景全部 `F1 = 1.0000 / AUC = 1.0000 / FPR = 0%`；双向流式 10/10 **0 LSB**、CRC 错帧拦截 ✓ | **PASS** |
-| **UORED-VAFCLS**（Fold 0 跨轴承，120 窗） | 62,132 B | 9,376 B | 27,808 B / 2,260 B | **0 LSB**（100%，4,320 输出） | 80,650 cyc (≈480 µs) / 18,608 cyc (≈111 µs) | Clean: `AUC = 0.8933 / F1 = 0.7368`；5 dB: `AUC = 0.9144 / FPR = 0%` | **PASS** |
-| **XJTU-SY**（Fold 0 跨轴承，120 窗） | 62,132 B | 9,376 B | 27,808 B / 2,260 B | **0 LSB**（100%，4,320 输出） | 80,648 cyc (≈480 µs) / 18,611 cyc (≈111 µs) | Clean: `AUC = 1.0000 / F1 = 0.8889 / FPR = 0%`；5 dB: `AUC = 1.0000 / F1 = 0.8000 / FPR = 0%` | **PASS** |
+| **UORED-VAFCLS**（离线 HIL，Fold 0，120 窗） | 62,132 B | 9,376 B | 27,808 B / 2,260 B | **0 LSB**（100%，4,320 输出） | 80,650 cyc (≈480 µs) / 18,608 cyc (≈111 µs) | Clean: `AUC = 0.8933 / F1 = 0.7368`；5 dB: `AUC = 0.9144 / FPR = 0% / F1 = 0.2353` *(单静态干净阈值压缩，SNR 分档可恢复至 F1 0.755)* | **PASS** |
+| **XJTU-SY**（离线 HIL，Fold 0，120 窗） | 62,132 B | 9,376 B | 27,808 B / 2,260 B | **0 LSB**（100%，4,320 输出） | 80,648 cyc (≈480 µs) / 18,611 cyc (≈111 µs) | Clean: `AUC = 1.0000 / F1 = 0.8889 / FPR = 0%`；5 dB: `AUC = 1.0000 / F1 = 0.8000 / FPR = 0%` | **PASS** |
 
-> 门限：固件本体 Flash ≤ 256 KB、总 Flash ≤ 1 MB（默认 CWRU 含 300 向量总 Flash `677,164 B`）、RAM ≤ 64 KB、Arena ≤ 8 KB、Golden ≤ 1 LSB、周期相对基线 ≤ +10%。Renode 为功能级仿真而非周期精确模型，周期数用于版本间性能回归监控。
+> **边界与门限说明**：
+> - **门限**：固件本体 Flash ≤ 256 KB、总 Flash ≤ 1 MB（默认 CWRU 含 300 向量总 Flash `677,164 B`）、RAM ≤ 64 KB、Arena ≤ 8 KB、Golden ≤ 1 LSB、周期相对基线 ≤ +10%。
+> - **CI 自动化 vs 离线归档**：GitHub Actions 每次 Push/PR 自动运行 **43 项 `pytest` 单测**（含全部 5 个数据集零泄漏切分与解析校验）及 **CWRU 完整 STM32F407VG 编译 + Renode HIL + 双向 MQTT/流式 E2E**；因原始数据集总计 >6 GB、UORED 需 Mendeley 浏览器下载且 XJTU-SY 不可再分发原始波形，4 数据集对比结果与 UORED/XJTU 跨轴承 HIL 指标为本地离线跑完后入库脱敏汇总 JSON（[`docs/benchmark_report.md`](docs/benchmark_report.md) 第 6.2 节）。
+> - **仿真边界**：当前所有 MCU 数据均来自 Renode 1.15.3 功能级仿真（周期数用于版本间回归监控），尚未开展 STM32F407 物理真板实测。
 
 ## 快速开始
 

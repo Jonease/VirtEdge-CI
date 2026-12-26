@@ -234,19 +234,27 @@
 | 实测数据集（未见测试域） | 固件本体 Flash | INT8 模型 | 总 RAM / Arena 实占 | Golden `q_out` 最大偏差（逐位一致率） | 平均特征 / 推理周期（168 MHz 估算） | 虚拟 MCU 实测检测表现 | 门禁结果 |
 |---|---:|---:|---:|---:|---:|---|:-:|
 | **CWRU** (`3 hp` + 4 档 SNR，300 窗) | `62,164 B` | `9,392 B` | `27,808 B` / `2,260 B` | **`0 LSB` (100.00%, 10,800/10,800)** | `80,649 cyc` (480 µs) / `18,609 cyc` (111 µs) | 全部 5 场景 `F1 = 1.0000`, `AUC = 1.0000`, `FPR = 0.00%`；双向 MQTT + CRC 流式 10/10 `0 LSB` | **PASS** |
-| **UORED-VAFCLS** (Fold 0 未见 4 轴承，120 窗) | `62,132 B` | `9,376 B` | `27,808 B` / `2,260 B` | **`0 LSB` (100.00%, 4,320/4,320)** | `80,650 cyc` (480 µs) / `18,608 cyc` (111 µs) | Clean: `AUC = 0.8933`, `F1 = 0.7368`; 5 dB: `AUC = 0.9144`, `FPR = 0.00%` | **PASS** |
+| **UORED-VAFCLS** (Fold 0 未见 4 轴承，120 窗) | `62,132 B` | `9,376 B` | `27,808 B` / `2,260 B` | **`0 LSB` (100.00%, 4,320/4,320)** | `80,650 cyc` (480 µs) / `18,608 cyc` (111 µs) | Clean: `AUC = 0.8933`, `F1 = 0.7368` (`Rec 70.0%`); 5 dB: `AUC = 0.9144`, `FPR = 0.00%`, `F1 = 0.2353` (`Rec 13.3%`, 4/30)* | **PASS** |
 | **XJTU-SY** (Fold 0 未见 3 轴承，120 窗) | `62,132 B` | `9,376 B` | `27,808 B` / `2,260 B` | **`0 LSB` (100.00%, 4,320/4,320)** | `80,648 cyc` (480 µs) / `18,611 cyc` (111 µs) | Clean: **`AUC = 1.0000`, `F1 = 0.8889`, `FPR = 0.00%`**; 5 dB: **`AUC = 1.0000`, `F1 = 0.8000`, `FPR = 0.00%`** | **PASS** |
 
+> \* **UORED 5 dB 场景 `AUC = 0.9144` 而 `F1 = 0.2353`（召回 4/30）的机理与校准验证**：固件仅烧录了**单一静态全局阈值 `VE_THRESHOLD`**（由干净段 LOBO `robQ95` 标定）。UORED 20 只异构轴承在干净状态下存在 17.4× 基线方差，导致干净标定阈值偏高（`thr_clean = 0.4028`）；当叠加 5 dB 白噪声后，均匀噪声底掩盖了不同健康轴承间的细微个体频谱差异，而噪声增强训练的自编码器对含噪流形重构误差更平滑，使整体分数尺度压缩约 4–5 倍（正常中位分由 `0.101 → 0.025`，`thr_5db = 0.0723`），高能故障冲击反而更易从被平滑的本底中凸显（`AUC` 由 `0.8933` 升至 **`0.9144`**），但单静态干净阈值下多数故障分落于阈值下方，造成 `Precision = 100% / FPR = 0%` 但 `Recall = 13.3%`。我们在同款未改动权重的 UORED Fold 0 全量窗口上验证了**无监督 SNR 分档阈值（5 dB LOBO `robQ95`）**：`thr_clean = 0.4028` 时 5 dB 全量 `AUC = 0.9065 / F1 = 0.3571 / Rec = 21.7% / FPR = 0.0%`；切换至无监督 `thr_5db = 0.0723` 后，5 dB 指标立即恢复至 **`F1 = 0.7551 (+0.398) / Rec = 61.9% / FPR = 3.91%`**（Oracle `Max-F1 = 0.8781`），证实瓶颈在于单静态阈值而非 INT8 模型表征能力。
+
 > **关键硬件验证结论**：跨越 3 套完全不同采集平台、采样率（25.6–48 kHz）与幅值量纲（`±16` / `±64` / `±256`）的模型，在未改动任何固件源码的前提下，STM32F407VG 上的 Flash/RAM/Arena 与计算周期保持 **±2 cyc 级完全确定性**，全部 **19,440 个 INT8 输出实现 `0 LSB` 逐位一致**，验证了 VirtEdge-CI 端到端工具链的跨数据集可移植性。
+
+### 6.2 CI 自动化边界与离线归档说明
+
+- **GitHub Actions 每次 Push/PR 自动执行**：全部 43 项 `pytest` 单测（含 5 个数据集的零泄漏切分与 Paderborn `.mat` 解析校验）、CWRU 默认 STM32F407VG 固件编译、Renode 1.15.3 Robot HIL、Flash/RAM/Arena 门禁、Golden 对齐与周期回归，以及双向 MQTT + UART RX 流式 E2E。
+- **本地离线运行并入库脱敏汇总产物**：4 数据集 × 7 模型基准 + 5 维消融（[`benchmark_results.json`](../training/artifacts/benchmark_results.json)，10 阶段累计耗时 `3,209.8 s`）与 UORED/XJTU 跨轴承 Renode HIL 指标（[`hil_uored.json`](../training/artifacts/hil_uored.json)、[`hil_xjtu.json`](../training/artifacts/hil_xjtu.json)）。不在 GitHub Actions 每次运行在线重跑的原因是：总原始数据超过 6 GB、UORED 托管于 Mendeley 需浏览器交互下载、XJTU-SY 未声明开源再分发许可不得提交原始波形入库。
 
 ---
 
 ## 7. 诚实局限性与工程落地建议
 
 1. **静态全局阈值无法吸收 10× 以上跨轴承健康本底差异**：在 UORED（17.4× 基线差）与 XJTU（3/15 轴承）上均暴露出“高 AUC / 高 Spearman ρ、但零样本静态阈值召回受限或早报”的现象。**落地建议**：保持 9.4 KB 通用 INT8 自编码器权重不变，在新轴承投运前 5–10 分钟采集无故障本底得分中位数 $s_0$ 与四分位距 $\text{IQR}_0$，以在线自适应阈值 $\tau_{\text{asset}} = s_0 + k \cdot \max(\text{IQR}_0, \sigma_{\min})$ 或 EMA 相对倍率告警。
-2. **噪声引起跨轴承得分幅值压缩**：UORED 5 dB 虚拟 HIL 实测显示，加噪后 `AUC` 反而高达 `0.9144`，但绝对重构分由 `0.101` 压缩至 `0.025`，令干净标定阈值下召回率下降。**落地建议**：噪声环境下将 `cal` 标定包含对应 SNR 档位，或根据高频底噪估计值做分档阈值查表。
+2. **噪声引起跨轴承得分幅值压缩**：如第 6.1 节量化所示，UORED 5 dB 下 `AUC` 升至 `0.9144`，但因白噪声平滑化令干净标定的单静态阈值偏保守（HIL `F1 = 0.2353 / Rec = 13.3%`）。采用按高频底噪估计值查表的 **无监督 SNR 分档阈值（LUT）** 即可在不改模型权重的前提下将 Fold 0 5 dB `F1` 由 `0.3571` 恢复至 **`0.7551`**（`FPR = 3.91%`）。
 3. **INT8 输入量化下限（`-6 dB` SNR）**：当环境白噪声超过 `-3 dB`（噪声功率达信号 2 倍以上）时，Z-score 特征超出 INT8 输入量化上下界产生饱和截断。若需在 `-6 dB` 以下极端噪声下工作，可将校准集扩展至 `-3 dB` 或在瓶颈层采用 INT16 激活量化（CMSIS-NN `s16` 核）。
-4. **Paderborn KAt 官网维护状态**：验证至本报告生成日，`groups.uni-paderborn.de/kat/BearingDataCenter` 返回 HTTP 503（官方维护通告预计至 `2027-01-04`）。仓库已完整实现并单元测试通过 [`training/datasets/paderborn.py`](../training/datasets/paderborn.py)（含 32 轴承目录、64k→12k 抗混叠抽取、3 组无泄漏旋转与 4 折 LOBO），官方镜像恢复后无需改代码即可直接接入。
+4. **虚拟仿真与物理真板边界**：当前所有 STM32F407VG 资源、0 LSB 逐位一致性与周期结果均在 Renode 1.15.3 功能级虚拟仿真中验证，尚未在物理 STM32F407 Discovery/Nucleo 开发板上进行实机功耗、实时 DMA 中断抖动与 ADC 实采噪声闭环实测，后续接入真板时可复用同一套 ELF 固件与 UART 二进制帧协议。
+5. **Paderborn KAt 官网维护状态**：验证至本报告生成日，`groups.uni-paderborn.de/kat/BearingDataCenter` 返回 HTTP 503（官方维护通告预计至 `2027-01-04`）。仓库已完整实现并单元测试通过 [`training/datasets/paderborn.py`](../training/datasets/paderborn.py)（含 32 轴承目录、64k→12k 抗混叠抽取、3 组无泄漏旋转与 4 折 LOBO），官方镜像恢复后无需改代码即可直接接入。
 
 ---
 
@@ -274,7 +282,7 @@ python3 tools/verify_cross_dataset_hil.py \
 
 ### 参考文献与数据集来源
 - **CWRU**: Case Western Reserve University Bearing Data Center (48 kHz Drive-End).
-- **UORED-VAFCLS**: H. Huang & N. Baddour, *University of Ottawa Rolling Element Dataset – Vibration and Acoustic Faults under Constant Load and Speed conditions*, Mendeley Data (CC BY 4.0).
+- **UORED-VAFCLS**: Sehri, Dumond & Bouchard, *University of Ottawa Rolling Element Dataset – Vibration and Acoustic Faults under Constant Load and Speed conditions (UORED-VAFCLS)*, Data in Brief 49:109327, 2023, doi:10.1016/j.dib.2023.109327 (Mendeley Data `y2px5tg92h/5`, CC BY 4.0).
 - **XJTU-SY**: B. Wang et al., *A Hybrid Prognostics Approach for Estimating Remaining Useful Life of Rolling Element Bearings*, IEEE Trans. Reliability, 2020.
 - **NASA IMS**: J. Lee, H. Qiu, G. Yu, J. Lin, Rexnord Technical Services, *IMS Bearing Data Set*, NASA Prognostics Data Repository.
 - **Paderborn KAt**: C. Lessmeier et al., *Condition Monitoring of Bearing Damage in Electromechanical Drive Systems by Using Motor Current Signals of Electric Motors: A Benchmark Data Set for Data-Driven Classification*, PHME 2016 (CC BY-NC 4.0).

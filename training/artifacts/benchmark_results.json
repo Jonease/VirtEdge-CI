@@ -16244,5 +16244,17 @@
       }
     }
   },
-  "elapsed_sec": 0.0
+  "elapsed_sec": 3209.8,
+  "stage_elapsed_sec": {
+    "cwru": 57.6,
+    "uored": 467.4,
+    "xjtu_cb": 539.5,
+    "xjtu_cc": 219.5,
+    "ims": 152.3,
+    "abl_p1": 269.3,
+    "abl_adc": 233.4,
+    "abl_feat": 331.1,
+    "abl_bn": 440.0,
+    "abl_rule": 499.7
+  }
 }
