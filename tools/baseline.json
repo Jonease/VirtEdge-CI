@@ -1,10 +1,10 @@
 {
-  "note": "STM32F407VG (Renode 1.15.3, SysTick @ 168 MHz) 双模式（300 窗多场景自测 + UART RX 流式）基线，用于 CI 回归检查",
+  "note": "STM32F407VG (Renode 1.15.3, SysTick @ 168 MHz) 去泄漏重训 CWRU 双模式（300 窗多场景自测 + UART RX 流式）基线，用于 v1.0.0 CI 回归检查",
   "renode_version": "1.15.3",
   "cpu_hz": 168000000,
-  "feat_cyc_avg": 80647,
-  "inf_cyc_avg": 18610,
-  "flash_firmware_bytes": 62084,
+  "feat_cyc_avg": 80649,
+  "inf_cyc_avg": 18609,
+  "flash_firmware_bytes": 62164,
   "ram_total_bytes": 27808,
   "arena_used_bytes": 2260
 }
