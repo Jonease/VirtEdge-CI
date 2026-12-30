@@ -185,6 +185,69 @@ def test_build_snr_lut_merges_overlapping_bins_monotonically():
     assert cfg.lut_min_db[-1] == pytest.approx(-100.0)
 
 
+def test_debounce_m_of_k_and_calibration_mute_and_set_cal():
+    """验证 M-of-K 防抖过滤单帧偶发尖峰、校准采集期默认静音与 SET_CAL 参数即时恢复。"""
+    cfg = TH.ThresholdConfig(
+        static_thr=2.0,
+        ref_noise_band_log10=1.0,
+        lut_min_db=[8.0, -100.0],
+        lut_thr=[2.0, 4.0],
+        lut_labels=["clean", "noisy"],
+    )
+    clean_feat = [0.0] * 4 + [-0.5] * 32  # est SNR = 15 dB -> bin 0 (2.0)
+    noisy_feat = [0.0] * 4 + [1.2] * 32   # est SNR = -2 dB -> bin 1 (4.0)
+
+    ctrl = TH.AdaptiveThresholdController(cfg, TH.THR_MODE_SNR_LUT)
+    ctrl.set_debounce(m=2, k=3, cal_mute=True)
+
+    # 1. 孤立单帧尖峰应被 2/3 防抖吸收（raw_anomaly=True, anomaly=False）
+    d1 = ctrl.evaluate(clean_feat, 9.0)
+    assert d1.raw_anomaly is True and d1.anomaly is False and d1.alarm_hits == 1
+    d2 = ctrl.evaluate(clean_feat, 0.5)
+    assert d2.raw_anomaly is False and d2.anomaly is False and d2.alarm_hits == 1
+    d3 = ctrl.evaluate(clean_feat, 0.5)
+    assert d3.raw_anomaly is False and d3.anomaly is False and d3.alarm_hits == 1
+    d4 = ctrl.evaluate(clean_feat, 0.5)
+    assert d4.alarm_hits == 0 and d4.anomaly is False
+
+    # 2. 连续或 3 窗内命中 2 帧故障应立即确认告警
+    d5 = ctrl.evaluate(clean_feat, 9.0)
+    assert d5.anomaly is False and d5.alarm_hits == 1
+    d6 = ctrl.evaluate(clean_feat, 0.5)
+    assert d6.anomaly is False and d6.alarm_hits == 1
+    d7 = ctrl.evaluate(clean_feat, 9.0)
+    assert d7.anomaly is True and d7.alarm_hits == 2
+
+    # 3. 校准采集期默认静音：即使高偏移得分 > 旧阈值，也不触发假警报
+    ctrl.cal_start(target_samples=4, target_mode=TH.CAL_TARGET_ASSET_SNR)
+    for idx in range(3):
+        dc = ctrl.evaluate(clean_feat, 5.0)
+        assert dc.cal_status == TH.CAL_COLLECTING
+        assert dc.raw_anomaly is True
+        assert dc.anomaly is False
+    dc_last = ctrl.evaluate(clean_feat, 5.0)
+    assert dc_last.cal_just_done is True and dc_last.cal_status == TH.CAL_READY
+    assert dc_last.anomaly is False  # 已按新基线抬高阈值
+
+    # 4. 复位后通过 set_cal 直接恢复持久化 alpha=2.5，零采集立即生效并按 SNR LUT 联合缩放
+    ctrl.cal_reset()
+    assert ctrl.cal_status == TH.CAL_OFF
+    ctrl.set_debounce(m=1, k=1, cal_mute=True)
+    ctrl.set_cal(asset_alpha=2.5, cal_s0=3.1, cal_iqr=0.4, target_mode=TH.CAL_TARGET_ASSET_SNR)
+    assert ctrl.cal_status == TH.CAL_READY
+    assert ctrl.mode == TH.THR_MODE_ASSET_SNR
+    assert ctrl.evaluate(clean_feat, 4.5).threshold == pytest.approx(5.0)
+    assert ctrl.evaluate(clean_feat, 4.5).anomaly is False
+    assert ctrl.evaluate(noisy_feat, 9.5).threshold == pytest.approx(10.0)
+    assert ctrl.evaluate(noisy_feat, 9.5).anomaly is False
+    assert ctrl.evaluate(noisy_feat, 10.5).anomaly is True
+
+    with pytest.raises(ValueError):
+        ctrl.set_debounce(m=4, k=3)
+    with pytest.raises(ValueError):
+        ctrl.set_cal(asset_alpha=0.0)
+
+
 @pytest.mark.skipif(shutil.which("gcc") is None, reason="host gcc not available")
 def test_c_firmware_threshold_matches_python_reference(tmp_path):
     """直接用 gcc 编译真实固件 firmware/src/threshold.c 并通过 ctypes 与 training/threshold.py 逐帧比对。"""
@@ -229,6 +292,11 @@ def test_c_firmware_threshold_matches_python_reference(tmp_path):
             ("cal_ref_sum", ctypes.c_float),
             ("cal_snr_sum", ctypes.c_float),
             ("buf", ctypes.c_float * TH.CAL_MAX_SAMPLES),
+            ("debounce_m", ctypes.c_uint8),
+            ("debounce_k", ctypes.c_uint8),
+            ("debounce_fill", ctypes.c_uint8),
+            ("cal_mute", ctypes.c_uint8),
+            ("debounce_mask", ctypes.c_uint16),
         ]
 
     class VeThresholdDecisionC(ctypes.Structure):
@@ -241,6 +309,8 @@ def test_c_firmware_threshold_matches_python_reference(tmp_path):
             ("base_thr", ctypes.c_float),
             ("threshold", ctypes.c_float),
             ("anomaly", ctypes.c_bool),
+            ("raw_anomaly", ctypes.c_bool),
+            ("alarm_hits", ctypes.c_uint8),
         ]
 
     lib.ve_thr_init.argtypes = [ctypes.POINTER(VeThresholdStateC), ctypes.POINTER(VeThresholdConfigC), ctypes.c_int]
@@ -252,6 +322,14 @@ def test_c_firmware_threshold_matches_python_reference(tmp_path):
     ]
     lib.ve_thr_cal_start.restype = ctypes.c_int
     lib.ve_thr_cal_reset.argtypes = [ctypes.POINTER(VeThresholdStateC)]
+    lib.ve_thr_set_debounce.argtypes = [
+        ctypes.POINTER(VeThresholdStateC), ctypes.c_uint8, ctypes.c_uint8, ctypes.c_bool,
+    ]
+    lib.ve_thr_set_debounce.restype = ctypes.c_int
+    lib.ve_thr_set_cal.argtypes = [
+        ctypes.POINTER(VeThresholdStateC), ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_int,
+    ]
+    lib.ve_thr_set_cal.restype = ctypes.c_int
     lib.ve_thr_evaluate.argtypes = [
         ctypes.POINTER(VeThresholdStateC), ctypes.POINTER(ctypes.c_float),
         ctypes.c_float, ctypes.POINTER(VeThresholdDecisionC),
@@ -282,13 +360,15 @@ def test_c_firmware_threshold_matches_python_reference(tmp_path):
         assert c_dec.cal_just_done == py_dec.cal_just_done
         assert c_dec.threshold == pytest.approx(py_dec.threshold, rel=1e-5, abs=1e-5)
         assert c_dec.anomaly == py_dec.anomaly
+        assert c_dec.raw_anomaly == py_dec.raw_anomaly
+        assert c_dec.alarm_hits == py_dec.alarm_hits
 
     # 1. SNR LUT 阶段
     for _ in range(20):
         feat = rng.uniform(-0.5, 2.0, size=36).astype(np.float32)
         check_step(feat, float(rng.uniform(0.2, 6.0)))
 
-    # 2. 启动联合校准（N=15, k=5.5）并验证收口后 C 与 Python 完全一致
+    # 2. 启动联合校准（N=15, k=5.5）并验证校准期静音 + 收口后 C 与 Python 完全一致
     assert lib.ve_thr_cal_start(ctypes.byref(c_st), 15, 5.5, 0.12, 0.03, TH.CAL_TARGET_ASSET_SNR) == 0
     py_ctrl.cal_start(15, 5.5, 0.12, 0.03, TH.CAL_TARGET_ASSET_SNR)
     for _ in range(30):
@@ -300,7 +380,17 @@ def test_c_firmware_threshold_matches_python_reference(tmp_path):
     assert c_st.cal_iqr == pytest.approx(py_ctrl.cal_iqr, rel=1e-5, abs=1e-5)
     assert c_st.cal_tau_base == pytest.approx(py_ctrl.cal_tau_base, rel=1e-5, abs=1e-5)
 
-    # 3. 切纯 ASSET、切 STATIC、再重置校准并验证非法模式拦截
+    # 3. 验证 M-of-K 防抖 (2/3) 与非法参数拦截
+    assert lib.ve_thr_set_debounce(ctypes.byref(c_st), 4, 3, True) == -1
+    assert lib.ve_thr_set_debounce(ctypes.byref(c_st), 0, 3, True) == -1
+    assert lib.ve_thr_set_debounce(ctypes.byref(c_st), 2, 17, True) == -1
+    assert lib.ve_thr_set_debounce(ctypes.byref(c_st), 2, 3, True) == 0
+    py_ctrl.set_debounce(2, 3, True)
+    for _ in range(25):
+        feat = rng.uniform(-0.5, 2.0, size=36).astype(np.float32)
+        check_step(feat, float(rng.uniform(0.5, 30.0)))
+
+    # 4. 切纯 ASSET、切 STATIC、再重置校准并验证 SET_CAL 参数恢复
     assert lib.ve_thr_set_mode(ctypes.byref(c_st), 99) == -1
     for m in (TH.THR_MODE_ASSET, TH.THR_MODE_STATIC, TH.THR_MODE_ASSET_SNR):
         assert lib.ve_thr_set_mode(ctypes.byref(c_st), m) == 0
@@ -314,3 +404,12 @@ def test_c_firmware_threshold_matches_python_reference(tmp_path):
     assert c_st.cal_status == py_ctrl.cal_status == TH.CAL_OFF
     feat = rng.uniform(-0.5, 2.0, size=36).astype(np.float32)
     check_step(feat, 3.0)
+
+    assert lib.ve_thr_set_cal(ctypes.byref(c_st), -1.0, 0.0, 0.0, TH.CAL_TARGET_ASSET_SNR) == -1
+    assert lib.ve_thr_set_cal(ctypes.byref(c_st), 2.35, 3.10, 0.42, TH.CAL_TARGET_ASSET_SNR) == 0
+    py_ctrl.set_cal(2.35, 3.10, 0.42, TH.CAL_TARGET_ASSET_SNR)
+    assert c_st.cal_status == py_ctrl.cal_status == TH.CAL_READY
+    assert c_st.asset_alpha == pytest.approx(py_ctrl.asset_alpha, rel=1e-5)
+    for _ in range(10):
+        feat = rng.uniform(-0.5, 2.0, size=36).astype(np.float32)
+        check_step(feat, float(rng.uniform(0.5, 20.0)))

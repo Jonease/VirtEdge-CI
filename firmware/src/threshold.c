@@ -57,6 +57,15 @@ static float quantile_sorted_f32(const float *a, int n, float q) {
   return a[lo] + (a[hi] - a[lo]) * frac;
 }
 
+static uint8_t popcount16(uint16_t x) {
+  uint8_t c = 0u;
+  while (x) {
+    x &= (uint16_t)(x - 1u);
+    ++c;
+  }
+  return c;
+}
+
 void ve_thr_init(VeThresholdState *st, const VeThresholdConfig *cfg, VeThresholdMode default_mode) {
   memset(st, 0, sizeof(*st));
   st->cfg = *cfg;
@@ -69,6 +78,11 @@ void ve_thr_init(VeThresholdState *st, const VeThresholdConfig *cfg, VeThreshold
   st->asset_alpha = 1.0f;
   st->cal_ref_thr = cfg->static_thr;
   st->cal_tau_base = cfg->static_thr;
+  st->debounce_m = 1u;
+  st->debounce_k = 1u;
+  st->debounce_fill = 0u;
+  st->cal_mute = 1u;
+  st->debounce_mask = 0u;
 }
 
 float ve_estimate_snr_db(const float *features, float ref_noise_band_log10) {
@@ -153,6 +167,8 @@ int ve_thr_cal_start(VeThresholdState *st, uint16_t target_samples, float k,
   st->cal_count = 0u;
   st->cal_ref_sum = 0.0f;
   st->cal_snr_sum = 0.0f;
+  st->debounce_mask = 0u;
+  st->debounce_fill = 0u;
   return 0;
 }
 
@@ -168,11 +184,60 @@ void ve_thr_cal_reset(VeThresholdState *st) {
   st->cal_ref_thr = st->cfg.static_thr;
   st->cal_tau_base = st->cfg.static_thr;
   st->cal_snr_db = 0.0f;
+  st->debounce_mask = 0u;
+  st->debounce_fill = 0u;
   if (st->mode == (uint8_t)VE_THR_MODE_ASSET) {
     st->mode = (uint8_t)VE_THR_MODE_STATIC;
   } else if (st->mode == (uint8_t)VE_THR_MODE_ASSET_SNR) {
     st->mode = (uint8_t)VE_THR_MODE_SNR_LUT;
   }
+}
+
+int ve_thr_set_debounce(VeThresholdState *st, uint8_t m, uint8_t k, bool cal_mute) {
+  if (!st) return -1;
+  if (k == 0u) {
+    m = 1u;
+    k = 1u;
+  }
+  if (k > VE_DEBOUNCE_MAX_K || m == 0u || m > k) {
+    return -1;
+  }
+  st->debounce_m = m;
+  st->debounce_k = k;
+  st->debounce_mask = 0u;
+  st->debounce_fill = 0u;
+  st->cal_mute = cal_mute ? 1u : 0u;
+  return 0;
+}
+
+int ve_thr_set_cal(VeThresholdState *st, float asset_alpha, float cal_s0, float cal_iqr,
+                   VeCalibTargetMode target_mode) {
+  if (!st || !isfinite(asset_alpha) || asset_alpha <= 0.0f) return -1;
+  if (!isfinite(cal_s0) || !isfinite(cal_iqr) || cal_s0 < 0.0f || cal_iqr < 0.0f) return -1;
+
+  if (target_mode == VE_CAL_TARGET_ASSET) {
+    st->mode = (uint8_t)VE_THR_MODE_ASSET;
+  } else if (target_mode == VE_CAL_TARGET_ASSET_SNR) {
+    st->mode = (uint8_t)VE_THR_MODE_ASSET_SNR;
+  } else {
+    const bool use_lut =
+        (st->mode == (uint8_t)VE_THR_MODE_SNR_LUT || st->mode == (uint8_t)VE_THR_MODE_ASSET_SNR);
+    st->mode = (uint8_t)(use_lut ? VE_THR_MODE_ASSET_SNR : VE_THR_MODE_ASSET);
+  }
+
+  st->asset_alpha = asset_alpha;
+  st->cal_ref_thr = st->cfg.static_thr;
+  st->cal_tau_base = asset_alpha * st->cfg.static_thr;
+  st->cal_s0 = cal_s0;
+  st->cal_iqr = cal_iqr;
+  st->cal_snr_db = 0.0f;
+  st->cal_count = 0u;
+  st->cal_ref_sum = 0.0f;
+  st->cal_snr_sum = 0.0f;
+  st->cal_status = (uint8_t)VE_CAL_READY;
+  st->debounce_mask = 0u;
+  st->debounce_fill = 0u;
+  return 0;
 }
 
 static void finish_calibration(VeThresholdState *st) {
@@ -196,6 +261,8 @@ static void finish_calibration(VeThresholdState *st) {
   st->cal_iqr = iqr_r * st->cal_ref_thr;
   st->cal_tau_base = st->asset_alpha * st->cal_ref_thr;
   st->cal_status = (uint8_t)VE_CAL_READY;
+  st->debounce_mask = 0u;
+  st->debounce_fill = 0u;
 }
 
 void ve_thr_evaluate(VeThresholdState *st, const float *features, float score,
@@ -230,6 +297,24 @@ void ve_thr_evaluate(VeThresholdState *st, const float *features, float score,
     }
   }
 
+  const bool raw = score > eff_thr;
+  bool anomaly = raw;
+  uint8_t hits = raw ? 1u : 0u;
+
+  if (st->cal_mute && st->cal_status == (uint8_t)VE_CAL_COLLECTING) {
+    anomaly = false;
+    hits = 0u;
+  } else if (st->debounce_k > 1u) {
+    const uint16_t win_mask =
+        (st->debounce_k >= VE_DEBOUNCE_MAX_K) ? 0xFFFFu : (uint16_t)((1u << st->debounce_k) - 1u);
+    st->debounce_mask = (uint16_t)(((st->debounce_mask << 1) | (raw ? 1u : 0u)) & win_mask);
+    if (st->debounce_fill < st->debounce_k) {
+      ++st->debounce_fill;
+    }
+    hits = popcount16(st->debounce_mask);
+    anomaly = (hits >= st->debounce_m);
+  }
+
   out->snr_db = snr_db;
   out->snr_bin = snr_bin;
   out->mode = st->mode;
@@ -237,5 +322,7 @@ void ve_thr_evaluate(VeThresholdState *st, const float *features, float score,
   out->cal_just_done = just_done;
   out->base_thr = base_thr;
   out->threshold = eff_thr;
-  out->anomaly = score > eff_thr;
+  out->anomaly = anomaly;
+  out->raw_anomaly = raw;
+  out->alarm_hits = hits;
 }

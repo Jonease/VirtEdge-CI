@@ -59,3 +59,14 @@ def test_lines_reassembles_fragmented_tcp_chunks():
 
     sock = FakeSock([b'{"a":', b'1}\r\n{"b":2}\n{"c":', b"3}"])
     assert list(bridge.lines(sock)) == [b'{"a":1}\r', b'{"b":2}', b'{"c":3}']
+
+
+def test_dashboard_uses_offline_vendored_assets():
+    dash = ROOT / "host" / "dashboard"
+    html = (dash / "index.html").read_text(encoding="utf-8")
+    assert "cdn.jsdelivr.net" not in html
+    assert 'src="vendor/mqtt.min.js"' in html
+    assert 'src="vendor/chart.umd.min.js"' in html
+    assert (dash / "vendor" / "mqtt.min.js").stat().st_size > 100_000
+    assert (dash / "vendor" / "chart.umd.min.js").stat().st_size > 100_000
+    assert '"3hp -6dB"' in html

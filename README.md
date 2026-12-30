@@ -31,13 +31,13 @@ Renode STM32F407VG ──► CMSIS-DSP 1024 点 RFFT (36 维特征) ──► TF
 | 目录 / 文件 | 说明 |
 |---|---|
 | `training/` | 多数据集零泄漏加载器（`datasets/`：CWRU、UORED-VAFCLS、XJTU-SY、NASA IMS、Paderborn KAt 适配器）、36 维特征提取参考实现（`features.py`）、自适应阈值与无监督 SNR LUT 参考实现（`threshold.py`）、7 模型基线与体积估算（`baselines.py`）、对比与 5 维消融套件（`benchmark.py`）、跨负载/跨轴承 INT8 训练与导出（`train.py`），以及入库产物（`artifacts/`，含 `benchmark_results.json` 与 `hil_{uored,xjtu}.json`） |
-| `firmware/` | STM32F407VG 裸机固件（CMake + `arm-none-eabi-gcc`）：寄存器级 USART2 收发与 DWT/SysTick 周期计数、CMSIS-DSP 1024 点 RFFT、TFLM + CMSIS-NN INT8 推理、片上无监督 SNR 估计/分档 LUT 与按设备在线 IQR 基线校准（`src/threshold.{h,c}`）、零堆 JSON 输出、UART RX CRC-16 数据帧（`'VE'`）与控制帧（`'VC'`）流式循环（可选 `-DVE_SKIP_SELFTEST=ON` 跳过内置自测） |
+| `firmware/` | STM32F407VG 裸机固件（CMake + `arm-none-eabi-gcc`，热路径 DSP/CMSIS-NN `-O3` + 全局 `-Os`）：寄存器级 USART2 收发（含 25 ms 字节间超时自愈）与 DWT/SysTick 周期计数、Flash 半表 Hann 窗 + CMSIS-DSP 1024 点 RFFT（36 维特征）、TFLM + CMSIS-NN INT8 推理、片上自适应阈值（`src/threshold.{h,c}`：SNR LUT / 按设备在线 IQR 校准 / M-of-K 告警防抖 / 校准期静音 / `SET_CAL` 参数恢复）、零堆 JSON 输出、半字节查表 CRC-16 数据帧（`'VE'`）与控制帧（`'VC'`）流式循环（可选 `-DVE_SKIP_SELFTEST=ON` 跳过内置自测） |
 | `renode/` | Renode 平台配置（`virtedge.repl`）、仿真启动脚本（`virtedge.resc`）和 Robot Framework HIL 测试（`virtedge.robot`） |
-| `host/` | 双帧二进制协议（`protocol.py`：2058 B `'VE'` 数据帧 + 24 B `'VC'` 控制帧）、双向串口↔MQTT 桥接（`bridge.py`）、实时振动推流与流控（`streamer.py`，支持 SNR 与异构基线偏移模拟）、同源 HTTP/MQTT 看板服务（`dashboard_server.py`）、实时看板（`dashboard/index.html`）、Mosquitto 配置（`mosquitto.conf`）与一键编排（`docker-compose.yml`） |
-| `tools/` | Flash/RAM/Arena 门限检查（`check_resources.py`）、Golden 与自适应阈值对齐评估（`evaluate.py`）、基线 Δ 对比报告生成（`render_report.py`）、跨数据集临时目录虚拟 HIL 验证器（`verify_cross_dataset_hil.py`）、对比/消融绘图脚本（`plot_benchmarks.py`）、自测与双向流式/校准端到端 MQTT 校验（`verify_e2e_mqtt.py`、`verify_e2e_stream.py`）与性能基线（`baseline.json`） |
-| `tests/` | `pytest` 单元测试与门禁负向测试（51 项，由 41 个测试函数经参数化展开）：覆盖片上自适应阈值（含宿主 `gcc -Werror` 编译真实 `threshold.c` 与 Python 逐帧交叉校验）、多数据集零泄漏切分、Paderborn `.mat` 解析、ADC 尺度不变性、`>1 LSB` 漂移、周期退化、分场景 F1 跌落、Flash/RAM/Arena 超限、CRC-16 错帧与 `'VE'/'VC'` 双帧协议 |
+| `host/` | 双帧二进制协议（`protocol.py`：2058 B `'VE'` 数据帧 + 24 B `'VC'` 控制帧，支持 `SET_MODE / CAL_START / CAL_RESET / GET_STATE / SET_DEBOUNCE / SET_CAL`）、带断线自动重连的双向串口↔MQTT 桥接（`bridge.py`）、实时振动推流与流控（`streamer.py`，支持 SNR 与异构基线偏移模拟）、同源 HTTP/MQTT 看板服务（`dashboard_server.py`）、全离线静态化实时看板（`dashboard/index.html` + `dashboard/vendor/`）、Mosquitto 配置（`mosquitto.conf`）、共用轻量 `Dockerfile` 与带健康检查的一键编排（`docker-compose.yml`） |
+| `tools/` | Flash/RAM/Arena 门限检查（`check_resources.py`）、Golden 与自适应阈值对齐评估（`evaluate.py`）、基线 Δ 对比报告生成（`render_report.py`）、跨数据集临时目录虚拟 HIL 验证器（`verify_cross_dataset_hil.py`）、对比/消融绘图脚本（`plot_benchmarks.py`）、自测与双向流式/校准/防抖/断帧超时端到端 MQTT 校验（`verify_e2e_mqtt.py`、`verify_e2e_stream.py`）与性能基线（`baseline.json`） |
+| `tests/` | `pytest` 单元测试与门禁负向测试（53 项，由 43 个测试函数经参数化展开）：覆盖片上自适应阈值（含宿主 `gcc -Werror` 编译真实 `threshold.c` 与 Python 逐帧交叉校验、M-of-K 防抖、校准期静音与 `SET_CAL`）、离线看板资产检查、多数据集零泄漏切分、Paderborn `.mat` 解析、ADC 尺度不变性、`>1 LSB` 漂移、周期退化、分场景 F1 跌落、Flash/RAM/Arena 超限、CRC-16 错帧与 `'VE'/'VC'` 双帧协议 |
 | `docs/` | 看板真实运行截图（`dashboard_live.png`）、完整多数据集对比与消融实验报告（[`benchmark_report.md`](docs/benchmark_report.md)）及 5 张高清图表（`figures/`） |
-| `.github/workflows/` | 自动虚拟 HIL CI（`ci.yml`，含 `pytest`、双向流式与在线校准 E2E、Job Summary 与 PR 基线 Δ 幂等评论）与手动重新训练工作流（`train.yml`） |
+| `.github/workflows/` | 自动虚拟 HIL CI（`ci.yml`，含去重触发与 `concurrency`、`pip` 缓存、`pytest`、绘图冒烟、双模式 + `-DVE_SKIP_SELFTEST=ON` 纯流式固件门禁、双向流式/防抖/超时/校准 E2E、Job Summary 与 PR 基线 Δ 幂等评论）与手动重新训练工作流（`train.yml`） |
 
 ## 评估协议与关键发现
 
@@ -93,13 +93,13 @@ Renode STM32F407VG ──► CMSIS-DSP 1024 点 RFFT (36 维特征) ──► TF
 
 | 实测数据集（未见测试域） | 固件本体 Flash | INT8 模型 | 总 RAM / Arena | Golden `q_out` 最大误差 | 平均特征 / 推理周期（168 MHz 估算） | 虚拟 MCU 实测检测表现 | 门禁 |
 |---|---:|---:|---:|---:|---:|---|:-:|
-| **CWRU**（默认 CI，3 hp + SNR LUT，300 窗） | 64,652 B | 9,392 B | 28,528 B / 2,260 B | **0 LSB**（100%，10,800 输出；阈值误差 5.4e-7） | 80,648 cyc (≈480 µs) / 19,230 cyc (≈114 µs) | 5 场景全部 `F1 = 1.0000 / AUC = 1.0000 / FPR = 0%`；双向流式 10/10 **0 LSB**、CRC 错帧拦截 ✓、SNR LUT 动态切换 ✓、2.5× 偏移按设备在线校准（FP 4→0 / TP 4/4）✓ | **PASS** |
+| **CWRU**（默认 CI，自适应阈值 + 优化版，300 窗） | 67,644 B *(纯流式 67,076 B)* | 9,392 B | **23,408 B** / 2,260 B | **0 LSB**（100%，10,800 输出；阈值误差 5.4e-7） | **77,306 cyc** (≈460 µs) / **16,538 cyc** (≈98 µs) | 5 场景全部 `F1 = 1.0000 / AUC = 1.0000 / FPR = 0%`；双向流式 10/10 **0 LSB**、CRC 错帧拦截 ✓、断帧超时自愈 ✓、SNR LUT 切换 ✓、2.5× 在线校准（校准期零误报 / FP 4→0 / TP 4/4）✓、2/3 防抖 ✓、`SET_CAL` 恢复 ✓ | **PASS** |
 | **UORED-VAFCLS**（离线 HIL 归档，v1.0.0 单静态，Fold 0，120 窗） | 62,132 B | 9,376 B | 27,808 B / 2,260 B | **0 LSB**（100%，4,320 输出） | 80,650 cyc (≈480 µs) / 18,608 cyc (≈111 µs) | Clean: `AUC = 0.8933 / F1 = 0.7368`；5 dB: `AUC = 0.9144 / FPR = 0% / F1 = 0.2353` *(现已内置自动 LOBO SNR LUT 导出与片上查表，本地重跑 `verify_cross_dataset_hil.py` 即可刷新至 F1 ~0.75)* | **PASS** |
 | **XJTU-SY**（离线 HIL 归档，v1.0.0 单静态，Fold 0，120 窗） | 62,132 B | 9,376 B | 27,808 B / 2,260 B | **0 LSB**（100%，4,320 输出） | 80,648 cyc (≈480 µs) / 18,611 cyc (≈111 µs) | Clean: `AUC = 1.0000 / F1 = 0.8889 / FPR = 0%`；5 dB: `AUC = 1.0000 / F1 = 0.8000 / FPR = 0%` | **PASS** |
 
 > **边界与门限说明**：
-> - **门限**：固件本体 Flash ≤ 256 KB、总 Flash ≤ 1 MB（默认 CWRU 含 300 向量总 Flash `679,652 B`）、RAM ≤ 64 KB、Arena ≤ 8 KB、Golden ≤ 1 LSB、阈值对齐 ≤ 1e-3、周期相对基线 ≤ +10%。
-> - **CI 自动化 vs 离线归档**：GitHub Actions 每次 Push/PR 自动运行 **51 项 `pytest` 单测**（含真实 `threshold.c` C-vs-Python 逐帧交叉校验及 5 个数据集零泄漏切分校验）及 **CWRU 完整 STM32F407VG 编译 + Renode HIL + 双向 MQTT/流式/在线校准 E2E**；因原始数据集总计 >6 GB、UORED 需 Mendeley 浏览器下载且 XJTU-SY 不可再分发原始波形，4 数据集对比结果与 UORED/XJTU 跨轴承 HIL 指标为本地离线跑完后入库脱敏汇总 JSON（[`docs/benchmark_report.md`](docs/benchmark_report.md) 第 6.2 节）。
+> - **门限**：固件本体 Flash ≤ 256 KB、总 Flash ≤ 1 MB（默认 CWRU 含 300 向量总 Flash `682,644 B`）、RAM ≤ 64 KB（当前实占 `23,408 B`）、Arena ≤ 8 KB（配额 `3,072 B`，实占 `2,260 B`）、Golden ≤ 1 LSB、阈值对齐 ≤ 1e-3、周期相对基线 ≤ +10%。
+> - **CI 自动化 vs 离线归档**：GitHub Actions 每次 Push（`main`）/ PR 自动运行 **53 项 `pytest` 单测**（43 个测试函数，含真实 `threshold.c` C-vs-Python 逐帧交叉校验、离线看板检查及 5 个数据集零泄漏切分校验）、绘图冒烟测试、**双模式与 `-DVE_SKIP_SELFTEST=ON` 纯流式两套 STM32F407VG 固件编译门禁 + Renode HIL + 双向 MQTT/流式/超时/防抖/在线校准 E2E**；因原始数据集总计 >6 GB、UORED 需 Mendeley 浏览器下载且 XJTU-SY 不可再分发原始波形，4 数据集对比结果与 UORED/XJTU 跨轴承 HIL 指标为本地离线跑完后入库脱敏汇总 JSON（[`docs/benchmark_report.md`](docs/benchmark_report.md) 第 6.2 节）。
 > - **仿真边界**：当前所有 MCU 数据均来自 Renode 1.15.3 功能级仿真（周期数用于版本间回归监控），尚未开展 STM32F407 物理真板实测。
 
 ## 快速开始
@@ -114,14 +114,15 @@ bash firmware/scripts/fetch_deps.sh
 cmake -S firmware -B firmware/build
 cmake --build firmware/build -j
 
-# 可选：跳过内置自测，编译仅占 ~64 KB Flash 的纯流式固件
-# cmake -S firmware -B firmware/build -DVE_SKIP_SELFTEST=ON
+# 可选：跳过内置自测，编译仅占 ~67 KB Flash / 23.4 KB RAM 的纯流式生产固件
+# cmake -S firmware -B firmware/build_stream -DVE_SKIP_SELFTEST=ON
+# cmake --build firmware/build_stream -j
 ```
 
 ### 2. 运行门禁单测、虚拟 HIL 测试与基线对比报告
 
 ```bash
-# 运行全部 51 项正向/负向门禁、自适应阈值 C-vs-Python 交叉校验与多数据集零泄漏单测
+# 运行全部 53 项正向/负向门禁、自适应阈值 C-vs-Python 交叉校验与多数据集零泄漏单测
 python3 -m pytest -v tests/
 
 mkdir -p build
@@ -147,15 +148,15 @@ python3 tools/render_report.py \
   --out build/pr_report.md
 ```
 
-### 3. 本地一键启动虚拟 MCU + 实时流式推流 + 交互看板
+### 3. 本地一键启动虚拟 MCU + 实时流式推流 + 离线交互看板
 
 先完成步骤 1 生成 `firmware/build/virtedge.elf`，然后：
 
 ```bash
-cd host && docker compose up
+cd host && docker compose up --build
 ```
 
-浏览器打开 `http://localhost:8080`（默认自动适配同源 `/api/state`，纯静态托管时直连 `ws://localhost:9001`）。虚拟 STM32F407 跑完 300 窗自测后自动切换到 `UART RX 流式就绪`，即可在页面顶部实时切换 **自动巡检 / 正常 (3 hp) / 注入故障 (3 hp)**、**环境底噪 SNR** 与 **异构轴承偏移 (1.0× / 2.0× / 2.5×)**，并通过 **MCU 片上自适应阈值控制条** 切换 `static / snr_lut / asset / asset_snr` 策略或一键触发 **按设备基线校准 (N=20)**，观察虚拟 MCU 动态阈值线实时自适应贴合。
+浏览器打开 `http://localhost:8080`（所有前端脚本已内置 `host/dashboard/vendor/`，**无需外网 CDN 即可完全离线运行**；默认自动适配同源 `/api/state`，纯静态托管时直连 `ws://localhost:9001`）。虚拟 STM32F407 跑完 300 窗自测后自动切换到 `UART RX 流式就绪`，即可在页面顶部实时切换 **自动巡检 / 正常 (3 hp) / 注入故障 (3 hp)**、**环境底噪 SNR** 与 **异构轴承偏移 (1.0× / 2.0× / 2.5×)**，并通过 **MCU 片上自适应阈值控制条** 切换 `static / snr_lut / asset / asset_snr` 策略、调整 **M-of-K 告警防抖**（`1/1` / `2/3` / `3/3`）、一键触发 **按设备基线校准 (N=20)** 或 **恢复已缓存基线 (`SET_CAL`)**，观察虚拟 MCU 动态阈值线实时自适应贴合。
 
 ### 4. 重新训练、复现多数据集对比试验与跨数据集 HIL（可选）
 
@@ -187,6 +188,7 @@ python3 tools/verify_cross_dataset_hil.py \
 
 - **本项目源码**：采用 [MIT License](LICENSE) 开源。
 - **构建时拉取的第三方固件依赖**（`firmware/scripts/fetch_deps.sh`，不随本仓库源码分发）：[TensorFlow Lite Micro](https://github.com/tensorflow/tflite-micro)（含 CMSIS-NN）、[ARM CMSIS-DSP](https://github.com/ARM-software/CMSIS-DSP) 与 [STMicroelectronics cmsis_device_f4](https://github.com/STMicroelectronics/cmsis_device_f4) 均采用 **Apache License 2.0**；仿真工具 [Renode](https://renode.io/) 采用 BSD-3-Clause。
+- **内置离线看板前端依赖**（`host/dashboard/vendor/`）：[Chart.js](https://www.chartjs.org/) 4.4.7 与 [MQTT.js](https://github.com/mqttjs/MQTT.js) 5.10.1 均采用 **MIT License**。
 - **公开轴承数据集**：本仓库**不包含任何原始公开数据集文件**，仅保留默认 CWRU 派生量化测试向量（`firmware/model/test_vectors.c`，源自 Case Western Reserve University 公开学术数据）及各数据集脱敏评估汇总指标（`training/artifacts/*.json`）。外部复现所需数据集均受其原发布方许可约束：
   - **CWRU**：Case Western Reserve University Bearing Data Center（学术公开数据）；
   - **UORED-VAFCLS**：Sehri, Dumond & Bouchard (*Data in Brief* 49:109327, 2023)，**CC BY 4.0**；

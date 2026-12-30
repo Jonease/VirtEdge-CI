@@ -2,8 +2,13 @@ name: VirtEdge-CI
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -26,6 +31,14 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Cache pip wheels
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/pip
+          key: pip-py312-${{ hashFiles('host/requirements.txt', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            pip-py312-
+
       - name: Install ARM toolchain, CMake and Mosquitto
         run: |
           sudo apt-get update -qq
@@ -37,11 +50,18 @@ jobs:
       - name: Install Python test & bridge dependencies
         run: |
           python3 -m pip install -q -r host/requirements.txt \
-            numpy scipy scikit-learn \
+            numpy scipy scikit-learn matplotlib \
             pytest robotframework==6.1 robotframework-retryfailed==0.2.0 psutil pyyaml pillow
 
       - name: Run unit & negative-gate tests (pytest)
         run: pytest -v tests/
+
+      - name: Smoke-test benchmark figure generator
+        run: |
+          python3 tools/plot_benchmarks.py \
+            --input training/artifacts/benchmark_results.json \
+            --metrics training/artifacts/metrics.json \
+            --out-dir build/fig_smoke
 
       - name: Cache firmware third_party (TFLM + CMSIS-NN + CMSIS-DSP)
         id: cache-tp
@@ -54,10 +74,15 @@ jobs:
         if: steps.cache-tp.outputs.cache-hit != 'true'
         run: bash firmware/scripts/fetch_deps.sh
 
-      - name: Build STM32F407 firmware
+      - name: Build STM32F407 firmware (Dual-Mode + Stream-Only Production Gate)
         run: |
           cmake -S firmware -B firmware/build
           cmake --build firmware/build -j"$(nproc)"
+          cmake -S firmware -B firmware/build_stream -DVE_SKIP_SELFTEST=ON
+          cmake --build firmware/build_stream -j"$(nproc)"
+          python3 tools/check_resources.py \
+            --elf firmware/build_stream/virtedge.elf \
+            --out build/resources_stream.json
 
       - name: Cache Renode portable
         id: cache-renode

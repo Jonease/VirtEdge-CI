@@ -1,10 +1,10 @@
 {
-  "note": "STM32F407VG (Renode 1.15.3, SysTick @ 168 MHz) 去泄漏 CWRU 双模式 + 片上自适应阈值（无监督 SNR 分档 LUT + 按设备在线基线校准）基线，用于 CI 回归检查",
+  "note": "STM32F407VG (Renode 1.15.3, SysTick @ 168 MHz) 去泄漏 CWRU 双模式 + 片上自适应阈值（SNR LUT / 按设备校准 / M-of-K 防抖 / 断帧超时 / Flash Hann 半表 + DSP/NN -O3）基线，用于 CI 回归检查",
   "renode_version": "1.15.3",
   "cpu_hz": 168000000,
-  "feat_cyc_avg": 80648,
-  "inf_cyc_avg": 19230,
-  "flash_firmware_bytes": 64652,
-  "ram_total_bytes": 28528,
+  "feat_cyc_avg": 77306,
+  "inf_cyc_avg": 16538,
+  "flash_firmware_bytes": 67644,
+  "ram_total_bytes": 23408,
   "arena_used_bytes": 2260
 }

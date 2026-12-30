@@ -47,6 +47,7 @@ add_library(cmsis_dsp STATIC
 target_include_directories(cmsis_dsp PUBLIC ${DSP}/Include ${DSP}/PrivateInclude)
 target_link_libraries(cmsis_dsp PUBLIC device)
 target_compile_definitions(cmsis_dsp PUBLIC ARM_MATH_CM4)
+target_compile_options(cmsis_dsp PRIVATE -O3)
 
 # ---------------------------------------------------------------- TFLite Micro + CMSIS-NN
 set(TFLM ${TP}/tflm)
@@ -55,9 +56,13 @@ file(GLOB_RECURSE TFLM_SRCS
   ${TFLM}/tensorflow/*.c
   ${TFLM}/third_party/cmsis_nn/Source/*.c
 )
+file(GLOB_RECURSE CMSIS_NN_SRCS
+  ${TFLM}/third_party/cmsis_nn/Source/*.c
+)
 # 自己提供计时实现；不使用 signal 库
 list(FILTER TFLM_SRCS EXCLUDE REGEX ".*/cortex_m_generic/micro_time\\.cc$")
 add_library(tflm STATIC ${TFLM_SRCS})
+set_source_files_properties(${CMSIS_NN_SRCS} PROPERTIES COMPILE_OPTIONS "-O3")
 target_include_directories(tflm PUBLIC
   ${TFLM}
   ${TFLM}/third_party/flatbuffers/include
@@ -97,6 +102,7 @@ if(NOT VE_SKIP_SELFTEST)
 endif()
 
 add_executable(virtedge.elf ${APP_SRCS})
+set_source_files_properties(src/features.c PROPERTIES COMPILE_OPTIONS "-O3")
 if(VE_SKIP_SELFTEST)
   target_compile_definitions(virtedge.elf PRIVATE VE_SKIP_SELFTEST=1)
 endif()

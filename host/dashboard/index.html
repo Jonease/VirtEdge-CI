@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231f6feb'/%3E%3Cpath d='M4 18h6l3-9 5 14 3-5h7' fill='none' stroke='%23fff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <title>VirtEdge-CI · 轴承异常检测实时看板</title>
-  <script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <script src="vendor/mqtt.min.js"></script>
+  <script src="vendor/chart.umd.min.js"></script>
   <style>
     :root {
       --bg: #0d1117;
@@ -187,7 +187,14 @@
         <button id="thr-asset_snr" data-thr-mode="asset_snr">联合自适应</button>
       </div>
       <div class="stream-group">
+        <span class="stream-label">防抖</span>
+        <select id="debounce-select" title="片上 M-of-K 滑动窗口告警防抖">
+          <option value="1:1" selected>1/1 (即时)</option>
+          <option value="2:3">2/3 (防抖)</option>
+          <option value="3:3">3/3 (严格)</option>
+        </select>
         <button id="btn-cal-start" class="primary" title="在健康状态下采集 20 帧建立按设备稳健基线">启动基线校准 (N=20)</button>
+        <button id="btn-cal-restore" title="将浏览器缓存的上次校准参数经 SET_CAL 控制帧恢复到 MCU">恢复基线</button>
         <button id="btn-cal-reset">重置校准</button>
         <span id="thr-cfg-hint" class="stream-label">模式: snr_lut · 校准: 未开启</span>
       </div>
@@ -266,7 +273,7 @@
 
   <script>
     const MAX_POINTS = 120;
-    const SCENARIO_LABELS = ["0-2hp clean", "3hp clean", "3hp 5dB", "3hp 0dB", "3hp -3dB"];
+    const SCENARIO_LABELS = ["0-2hp clean", "3hp clean", "3hp 5dB", "3hp 0dB", "3hp -3dB", "3hp -6dB"];
     const THR_MODE_NAMES = ["static", "snr_lut", "asset", "asset_snr"];
     const CAL_STATUS_TEXT = ["未开启", "采集中…", "已校准"];
     let client = null;
@@ -275,7 +282,7 @@
     let lastHttpId = 0;
     let state = resetState();
     let streamCfg = { mode: "auto", snr_db: null, asset_shift: 1.0, paused: false };
-    let mcuThr = { mode: 1, cal: 0, alpha: 1.0, s0: null, iqr: null, tau_base: null, snr_lut_n: 6 };
+    let mcuThr = { mode: 1, cal: 0, alpha: 1.0, s0: null, iqr: null, tau_base: null, snr_lut_n: 6, db_m: 1, db_k: 1 };
 
     function resetState() {
       return {
@@ -380,11 +387,15 @@
         const el = document.getElementById("thr-" + key);
         if (el) el.className = key === mName ? "active" : "";
       }
+      const dbSel = document.getElementById("debounce-select");
+      const dbVal = `${mcuThr.db_m || 1}:${mcuThr.db_k || 1}`;
+      if (dbSel && [...dbSel.options].some(o => o.value === dbVal)) dbSel.value = dbVal;
       const calLabel = CAL_STATUS_TEXT[mcuThr.cal] || "未开启";
       const extra = mcuThr.cal === 2 && mcuThr.alpha != null
         ? ` · α=${Number(mcuThr.alpha).toFixed(2)}${mcuThr.s0 != null ? ` (s0=${Number(mcuThr.s0).toFixed(2)}, IQR=${Number(mcuThr.iqr).toFixed(2)})` : ""}`
         : "";
-      document.getElementById("thr-cfg-hint").textContent = `模式: ${mName} · 校准: ${calLabel}${extra}`;
+      const dbTag = (mcuThr.db_k || 1) > 1 ? ` · 防抖 ${mcuThr.db_m}/${mcuThr.db_k}` : "";
+      document.getElementById("thr-cfg-hint").textContent = `模式: ${mName} · 校准: ${calLabel}${extra}${dbTag}`;
       const pillCls = mcuThr.cal === 1 ? "connecting" : (mcuThr.cal === 2 ? "online" : "stream");
       setPill("cal-pill", "cal-state", pillCls,
         mcuThr.cal === 2 ? `${mName} · α=${Number(mcuThr.alpha).toFixed(2)}` : `${mName} · ${calLabel}`);
@@ -473,6 +484,8 @@
       if (typeof msg.s0 === "number") mcuThr.s0 = msg.s0;
       if (typeof msg.iqr === "number") mcuThr.iqr = msg.iqr;
       if (typeof msg.tau_base === "number") mcuThr.tau_base = msg.tau_base;
+      if (typeof msg.db_m === "number") mcuThr.db_m = msg.db_m;
+      if (typeof msg.db_k === "number") mcuThr.db_k = msg.db_k;
       renderThrState();
     }
 
@@ -484,6 +497,13 @@
       if (typeof msg.s0 === "number") mcuThr.s0 = msg.s0;
       if (typeof msg.iqr === "number") mcuThr.iqr = msg.iqr;
       if (typeof msg.tau_base === "number") mcuThr.tau_base = msg.tau_base;
+      try {
+        const dev = document.getElementById("dev-id").value.trim() || "virtedge-01";
+        localStorage.setItem(`virtedge_cal_${dev}`, JSON.stringify({
+          alpha: mcuThr.alpha, s0: mcuThr.s0 || 0, iqr: mcuThr.iqr || 0,
+          target_mode: mcuThr.mode === 2 ? "asset" : "asset_snr",
+        }));
+      } catch {}
       renderThrState();
       document.getElementById("summary-line").textContent =
         `设备基线校准完成 (N=${msg.cal_n}) · s0=${Number(msg.s0).toFixed(3)} · IQR=${Number(msg.iqr).toFixed(3)} · τ=${Number(msg.tau_base).toFixed(3)} (α=${Number(msg.alpha).toFixed(2)})`;
@@ -707,8 +727,22 @@
         sendMcuCmd({ op: "set_mode", mode: key });
       });
     }
+    document.getElementById("debounce-select").addEventListener("change", (e) => {
+      const [m, k] = e.target.value.split(":").map(Number);
+      sendMcuCmd({ op: "set_debounce", m, k, cal_mute: true });
+    });
     document.getElementById("btn-cal-start").addEventListener("click", () => {
       sendMcuCmd({ op: "cal_start", samples: 20, target_mode: "asset_snr" });
+    });
+    document.getElementById("btn-cal-restore").addEventListener("click", () => {
+      const dev = document.getElementById("dev-id").value.trim() || "virtedge-01";
+      let saved = null;
+      try { saved = JSON.parse(localStorage.getItem(`virtedge_cal_${dev}`) || "null"); } catch {}
+      if (!saved || !(saved.alpha > 0)) {
+        document.getElementById("summary-line").textContent = "未找到已缓存的设备基线，请先执行一次基线校准。";
+        return;
+      }
+      sendMcuCmd({ op: "set_cal", alpha: saved.alpha, s0: saved.s0 || 0, iqr: saved.iqr || 0, target_mode: saved.target_mode || "asset_snr" });
     });
     document.getElementById("btn-cal-reset").addEventListener("click", () => {
       sendMcuCmd({ op: "cal_reset" });

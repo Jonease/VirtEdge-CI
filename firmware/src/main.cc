@@ -45,10 +45,18 @@
 #define VE_CTRL_BODY_LEN 22
 #define VE_CTRL_TOTAL_LEN (VE_CTRL_BODY_LEN + VE_FRAME_CRC_LEN)
 
-#define VE_OP_SET_MODE  1u
-#define VE_OP_CAL_START 2u
-#define VE_OP_CAL_RESET 3u
-#define VE_OP_GET_STATE 4u
+#define VE_OP_SET_MODE     1u
+#define VE_OP_CAL_START    2u
+#define VE_OP_CAL_RESET    3u
+#define VE_OP_GET_STATE    4u
+#define VE_OP_SET_DEBOUNCE 5u
+#define VE_OP_SET_CAL      6u
+
+/* 流式帧字节间超时：25 ms @ 168 MHz（4.2M cyc，约为 115200 bps 单字节周期的 288 倍），
+ * 既能吸收上位机/TCP 发送抖动，又能在断帧丢字节时快速超时重同步且兼容 Renode 仿真速度。 */
+#ifndef VE_RX_BYTE_TIMEOUT_CYC
+#define VE_RX_BYTE_TIMEOUT_CYC (VE_CPU_HZ / 40u)
+#endif
 
 static char s_line[640];
 /* 4 字节对齐，使 s_rx_frame + 8 可直接按 int16_t* 读取，零额外拷贝。 */
@@ -93,14 +101,18 @@ static int fmt_f2(char *p, size_t cap, float v) {
                   (unsigned long)(scaled % 100ULL));
 }
 
-/* CRC-16/CCITT-FALSE: poly=0x1021, init=0xFFFF, no reflect, xorout=0x0000 */
+/* CRC-16/CCITT-FALSE: poly=0x1021, init=0xFFFF, no reflect, xorout=0x0000
+ * 采用 16 项半字节查表（32 B Flash），较逐 bit 循环提速 ~4x。 */
 static uint16_t crc16_ccitt(const uint8_t *data, int len) {
+  static const uint16_t k_tbl[16] = {
+      0x0000u, 0x1021u, 0x2042u, 0x3063u, 0x4084u, 0x50A5u, 0x60C6u, 0x70E7u,
+      0x8108u, 0x9129u, 0xA14Au, 0xB16Bu, 0xC18Cu, 0xD1ADu, 0xE1CEu, 0xF1EFu,
+  };
   uint16_t crc = 0xFFFFu;
   for (int i = 0; i < len; ++i) {
-    crc ^= (uint16_t)data[i] << 8;
-    for (int b = 0; b < 8; ++b) {
-      crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
-    }
+    const uint8_t b = data[i];
+    crc = (uint16_t)((crc << 4) ^ k_tbl[((crc >> 12) ^ (b >> 4)) & 0x0Fu]);
+    crc = (uint16_t)((crc << 4) ^ k_tbl[((crc >> 12) ^ (b & 0x0Fu)) & 0x0Fu]);
   }
   return crc;
 }
@@ -144,11 +156,13 @@ static void emit_ctrl_ack_json(uint32_t seq, uint8_t op, bool ok, const VeThresh
   emit(snprintf(s_line, sizeof(s_line),
                 "{\"ctrl_ack\":true,\"seq\":%lu,\"op\":%u,\"ok\":%s,\"mode\":%u,"
                 "\"cal\":%u,\"cal_n\":%u,\"cal_target\":%u,\"alpha\":%s,"
-                "\"s0\":%s,\"iqr\":%s,\"tau_base\":%s,\"thr_static\":%s,\"snr_lut_n\":%u}\r\n",
+                "\"s0\":%s,\"iqr\":%s,\"tau_base\":%s,\"thr_static\":%s,\"snr_lut_n\":%u,"
+                "\"db_m\":%u,\"db_k\":%u,\"cal_mute\":%s}\r\n",
                 (unsigned long)seq, (unsigned)op, ok ? "true" : "false",
                 (unsigned)st->mode, (unsigned)st->cal_status, (unsigned)st->cal_count,
                 (unsigned)st->cal_target, alpha_s, s0_s, iqr_s, tau_s, base_s,
-                (unsigned)st->cfg.lut_n));
+                (unsigned)st->cfg.lut_n, (unsigned)st->debounce_m, (unsigned)st->debounce_k,
+                st->cal_mute ? "true" : "false"));
 }
 
 static void emit_inference_json(uint32_t seq, int sc, int label, const InferenceResult *res,
@@ -199,6 +213,13 @@ static void handle_ctrl_frame(const uint8_t *frame) {
     ve_thr_cal_reset(&s_thr);
   } else if (op == VE_OP_GET_STATE) {
     ok = true;
+  } else if (op == VE_OP_SET_DEBOUNCE) {
+    const uint8_t m = (uint8_t)(param_u16 & 0xFFu);
+    const uint8_t k = (uint8_t)((param_u16 >> 8) & 0xFFu);
+    const bool cal_mute = (flags & 0x01u) != 0u;
+    ok = (ve_thr_set_debounce(&s_thr, m, k, cal_mute) == 0);
+  } else if (op == VE_OP_SET_CAL) {
+    ok = (ve_thr_set_cal(&s_thr, param_f0, param_f1, param_f2, (VeCalibTargetMode)flags) == 0);
   } else {
     ok = false;
   }
@@ -215,10 +236,16 @@ static void stream_loop(float *feats, InferenceResult *res) {
     uint8_t magic1 = 0u;
     int state = 0;
     while (state < 2) {
-      const uint8_t b = uart_read_byte();
       if (state == 0) {
+        const uint8_t b = uart_read_byte();
         if (b == VE_FRAME_MAGIC0) state = 1;
       } else {
+        const int bi = uart_read_byte_timeout(VE_RX_BYTE_TIMEOUT_CYC);
+        if (bi < 0) {
+          state = 0;
+          continue;
+        }
+        const uint8_t b = (uint8_t)bi;
         if (b == VE_FRAME_MAGIC1 || b == VE_CTRL_MAGIC1) {
           magic1 = b;
           state = 2;
@@ -231,12 +258,26 @@ static void stream_loop(float *feats, InferenceResult *res) {
     s_rx_frame[1] = magic1;
 
     if (magic1 == VE_CTRL_MAGIC1) {
-      uart_read_exact(s_rx_frame + 2, VE_CTRL_TOTAL_LEN - 2);
+      const int expect = VE_CTRL_TOTAL_LEN - 2;
+      const int got = uart_read_exact_timeout(s_rx_frame + 2, expect, VE_RX_BYTE_TIMEOUT_CYC);
+      if (got < expect) {
+        emit(snprintf(s_line, sizeof(s_line),
+                      "{\"stream\":true,\"seq\":0,\"error\":\"timeout\",\"got\":%d,\"exp\":%d}\r\n",
+                      got + 2, VE_CTRL_TOTAL_LEN));
+        continue;
+      }
       handle_ctrl_frame(s_rx_frame);
       continue;
     }
 
-    uart_read_exact(s_rx_frame + 2, VE_FRAME_TOTAL_LEN - 2);
+    const int expect = VE_FRAME_TOTAL_LEN - 2;
+    const int got = uart_read_exact_timeout(s_rx_frame + 2, expect, VE_RX_BYTE_TIMEOUT_CYC);
+    if (got < expect) {
+      emit(snprintf(s_line, sizeof(s_line),
+                    "{\"stream\":true,\"seq\":0,\"error\":\"timeout\",\"got\":%d,\"exp\":%d}\r\n",
+                    got + 2, VE_FRAME_TOTAL_LEN));
+      continue;
+    }
 
     const uint32_t seq = read_u32_le(s_rx_frame + 2);
     const uint8_t label = s_rx_frame[6];

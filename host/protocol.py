@@ -44,6 +44,8 @@ OP_SET_MODE = 1
 OP_CAL_START = 2
 OP_CAL_RESET = 3
 OP_GET_STATE = 4
+OP_SET_DEBOUNCE = 5
+OP_SET_CAL = 6
 
 THR_MODE_STATIC = 0
 THR_MODE_SNR_LUT = 1
@@ -59,6 +61,8 @@ OP_NAMES = {
     OP_CAL_START: "cal_start",
     OP_CAL_RESET: "cal_reset",
     OP_GET_STATE: "get_state",
+    OP_SET_DEBOUNCE: "set_debounce",
+    OP_SET_CAL: "set_cal",
 }
 NAME_TO_OP = {v: k for k, v in OP_NAMES.items()}
 
@@ -77,16 +81,25 @@ CAL_TARGET_NAMES = {
 }
 
 
-def crc16_ccitt(data: bytes | bytearray | memoryview) -> int:
-    """CRC-16/CCITT-FALSE: poly=0x1021, init=0xFFFF, 无反转无异或。"""
-    crc = 0xFFFF
-    for b in data:
-        crc ^= b << 8
+def _build_crc16_table() -> tuple[int, ...]:
+    tbl = []
+    for byte in range(256):
+        c = byte << 8
         for _ in range(8):
-            if crc & 0x8000:
-                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
-            else:
-                crc = (crc << 1) & 0xFFFF
+            c = ((c << 1) ^ 0x1021) & 0xFFFF if (c & 0x8000) else ((c << 1) & 0xFFFF)
+        tbl.append(c)
+    return tuple(tbl)
+
+
+_CRC16_TABLE = _build_crc16_table()
+
+
+def crc16_ccitt(data: bytes | bytearray | memoryview) -> int:
+    """CRC-16/CCITT-FALSE: poly=0x1021, init=0xFFFF, 无反转无异或（256 项查表）。"""
+    crc = 0xFFFF
+    tbl = _CRC16_TABLE
+    for b in data:
+        crc = ((crc << 8) & 0xFFFF) ^ tbl[((crc >> 8) ^ b) & 0xFF]
     return crc
 
 
@@ -159,6 +172,14 @@ def unpack_ctrl_frame(frame: bytes) -> dict:
     }
 
 
+def _parse_cal_target(raw_target) -> int:
+    if isinstance(raw_target, str) and raw_target in CAL_TARGET_NAMES:
+        return CAL_TARGET_NAMES[raw_target]
+    if isinstance(raw_target, int) and not isinstance(raw_target, bool):
+        return raw_target
+    raise ValueError(f"invalid target_mode: {raw_target!r}")
+
+
 def pack_mcu_cmd_json(seq: int, cmd: dict) -> bytes:
     """将看板/MQTT 上层 JSON 控制命令编码为 24 字节 'VC' 二进制控制帧。"""
     raw_op = cmd.get("op")
@@ -181,19 +202,28 @@ def pack_mcu_cmd_json(seq: int, cmd: dict) -> bytes:
         return pack_ctrl_frame(cmd_seq, op, flags=flags)
 
     if op == OP_CAL_START:
-        raw_target = cmd.get("target_mode", "keep")
-        if isinstance(raw_target, str) and raw_target in CAL_TARGET_NAMES:
-            flags = CAL_TARGET_NAMES[raw_target]
-        elif isinstance(raw_target, int) and not isinstance(raw_target, bool):
-            flags = raw_target
-        else:
-            raise ValueError(f"invalid target_mode: {raw_target!r}")
+        flags = _parse_cal_target(cmd.get("target_mode", "keep"))
         samples = int(cmd.get("samples", 0))
         k = float(cmd.get("k", 0.0))
         min_rel = float(cmd.get("min_rel_spread", 0.0))
         min_abs = float(cmd.get("min_abs_spread", 0.0))
         return pack_ctrl_frame(cmd_seq, op, flags=flags, param_u16=samples,
                                param_f0=k, param_f1=min_rel, param_f2=min_abs)
+
+    if op == OP_SET_DEBOUNCE:
+        m = int(cmd.get("m", 1))
+        k = int(cmd.get("k", 1))
+        if not (0 <= m <= 255 and 0 <= k <= 255):
+            raise ValueError(f"invalid debounce m={m}, k={k}")
+        cal_mute = bool(cmd.get("cal_mute", True))
+        return pack_ctrl_frame(cmd_seq, op, flags=(1 if cal_mute else 0), param_u16=((k << 8) | m))
+
+    if op == OP_SET_CAL:
+        flags = _parse_cal_target(cmd.get("target_mode", "asset_snr"))
+        alpha = float(cmd["alpha"])
+        s0 = float(cmd.get("s0", 0.0))
+        iqr = float(cmd.get("iqr", 0.0))
+        return pack_ctrl_frame(cmd_seq, op, flags=flags, param_f0=alpha, param_f1=s0, param_f2=iqr)
 
     if op in (OP_CAL_RESET, OP_GET_STATE):
         return pack_ctrl_frame(cmd_seq, op)
