@@ -6,7 +6,7 @@
 
 ## 1. 核心结论摘要
 
-1. **修复 CWRU 历史潜在泄漏并建立多数据集零泄漏协议**：发现并修复了原 `train.py` 中 `0–2 hp` LOLO 标定与 `ref_rms` 计算包含同域测试尾段 `[88%:100%]` 的轻微泄漏；全部 4 个数据集均落实“按物理轴承 / 按工况 / 按试验运行组严格互斥切分”，并配套 43 个 `pytest` 单元测试自动校验零重叠与协议边界。
+1. **修复 CWRU 历史潜在泄漏并建立多数据集零泄漏协议**：发现并修复了原 `train.py` 中 `0–2 hp` LOLO 标定与 `ref_rms` 计算包含同域测试尾段 `[88%:100%]` 的轻微泄漏；全部 4 个数据集均落实“按物理轴承 / 按工况 / 按试验运行组严格互斥切分”，并配套 51 项 `pytest` 单元测试（41 个测试函数，含参数化展开）自动校验零重叠、协议边界与片上自适应阈值对齐。
 2. **揭示单数据集评估的“算法幻觉”，确立 `AE-INT8` 的边缘部署帕累托优势**：
    - 离线重模型 `IForest-100`（`156.8 KB`）与 `OC-SVM(RBF)`（`35.4 KB`，`8,820 MACs`）在干净单一场景可获高分，但跨场景存在致命短板：`IForest-100` 在 CWRU `0 dB` 误报率飙升至 **`100%`**、在 UORED 跨轴承跌至 `AUC = 0.6962`、在 NASA IMS 自然失效几乎失效（`F1 = 0.0850`，漏报 3/4 自然失效轴承）；`OC-SVM(RBF)` 在 CWRU `0 dB` 误报率同样 **`100%`**、在 UORED 加入 `10 dB` 噪声后 `AUC` 骤降 `-0.097`（`0.848 → 0.751`）、在 XJTU 跨工况 `q99` 下 `F1 = 0.000`。
    - 超轻量 `Time-4D`（`0.08 KB`）依赖幅值跃升，在 CWRU `-3 dB` 误报率崩溃至 **`95.3%`**，并在 NASA IMS 44 天长寿自然失效 `Set 3 B3` 上完全漏报（`0.0 h`）；`PCA-6`（`1.0 KB`）在 NASA IMS `Set 1 B3` 上完全漏报（`0.0 h`）。
@@ -243,17 +243,17 @@
 
 ### 6.2 CI 自动化边界与离线归档说明
 
-- **GitHub Actions 每次 Push/PR 自动执行**：全部 43 项 `pytest` 单测（含 5 个数据集的零泄漏切分与 Paderborn `.mat` 解析校验）、CWRU 默认 STM32F407VG 固件编译、Renode 1.15.3 Robot HIL、Flash/RAM/Arena 门禁、Golden 对齐与周期回归，以及双向 MQTT + UART RX 流式 E2E。
+- **GitHub Actions 每次 Push/PR 自动执行**：全部 51 项 `pytest` 单测（41 个测试函数，含参数化展开；覆盖 5 个数据集的零泄漏切分、Paderborn `.mat` 解析及真实 `threshold.c` C-vs-Python 交叉校验）、CWRU 默认 STM32F407VG 固件编译、Renode 1.15.3 Robot HIL、Flash/RAM/Arena 门禁、Golden 与阈值对齐及周期回归，以及双向 MQTT + UART RX 流式/在线校准 E2E。
 - **本地离线运行并入库脱敏汇总产物**：4 数据集 × 7 模型基准 + 5 维消融（[`benchmark_results.json`](../training/artifacts/benchmark_results.json)，10 阶段累计耗时 `3,209.8 s`）与 UORED/XJTU 跨轴承 Renode HIL 指标（[`hil_uored.json`](../training/artifacts/hil_uored.json)、[`hil_xjtu.json`](../training/artifacts/hil_xjtu.json)）。不在 GitHub Actions 每次运行在线重跑的原因是：总原始数据超过 6 GB、UORED 托管于 Mendeley 需浏览器交互下载、XJTU-SY 未声明开源再分发许可不得提交原始波形入库。
 
 ---
 
-## 7. 诚实局限性与工程落地建议
+## 7. 诚实局限性与工程落地进展
 
-1. **静态全局阈值无法吸收 10× 以上跨轴承健康本底差异**：在 UORED（17.4× 基线差）与 XJTU（3/15 轴承）上均暴露出“高 AUC / 高 Spearman ρ、但零样本静态阈值召回受限或早报”的现象。**落地建议**：保持 9.4 KB 通用 INT8 自编码器权重不变，在新轴承投运前 5–10 分钟采集无故障本底得分中位数 $s_0$ 与四分位距 $\text{IQR}_0$，以在线自适应阈值 $\tau_{\text{asset}} = s_0 + k \cdot \max(\text{IQR}_0, \sigma_{\min})$ 或 EMA 相对倍率告警。
-2. **噪声引起跨轴承得分幅值压缩**：如第 6.1 节量化所示，UORED 5 dB 下 `AUC` 升至 `0.9144`，但因白噪声平滑化令干净标定的单静态阈值偏保守（HIL `F1 = 0.2353 / Rec = 13.3%`）。采用按高频底噪估计值查表的 **无监督 SNR 分档阈值（LUT）** 即可在不改模型权重的前提下将 Fold 0 5 dB `F1` 由 `0.3571` 恢复至 **`0.7551`**（`FPR = 3.91%`）。
-3. **INT8 输入量化下限（`-6 dB` SNR）**：当环境白噪声超过 `-3 dB`（噪声功率达信号 2 倍以上）时，Z-score 特征超出 INT8 输入量化上下界产生饱和截断。若需在 `-6 dB` 以下极端噪声下工作，可将校准集扩展至 `-3 dB` 或在瓶颈层采用 INT16 激活量化（CMSIS-NN `s16` 核）。
-4. **虚拟仿真与物理真板边界**：当前所有 STM32F407VG 资源、0 LSB 逐位一致性与周期结果均在 Renode 1.15.3 功能级虚拟仿真中验证，尚未在物理 STM32F407 Discovery/Nucleo 开发板上进行实机功耗、实时 DMA 中断抖动与 ADC 实采噪声闭环实测，后续接入真板时可复用同一套 ELF 固件与 UART 二进制帧协议。
+1. **静态全局阈值无法吸收 10× 以上跨轴承健康本底差异（已实现片上按设备在线基线校准）**：在 UORED（17.4× 基线差）与 XJTU（3/15 轴承）上均暴露出“高 AUC / 高 Spearman ρ、但零样本静态阈值召回受限或早报”的现象。**工程落地**：已在固件 [`firmware/src/threshold.{h,c}`](../firmware/src/threshold.c) 中实现零堆静态 RAM（512 B）的按设备在线稳健基线校准，保持 9.4 KB 通用 INT8 自编码器权重不变，通过 UART RX 24 B `'VC'` 控制帧触发采集前 `N` 帧（4–128 窗）无故障本底得分，计算稳健中位数与四分位距倍率 $\alpha_{\text{asset}} = r_{50} + k \cdot \max(\text{IQR}_r, 0.10 r_{50}, 0.02)$（支持独立 `ASSET` 与联合 `ASSET_SNR` 模式）。在 Renode STM32F407VG 端到端实测中，2.5× 异构高基线偏移下将误报由 `4/4` 清零至 `0/4` 且故障召回保持 `4/4`（全量 3 hp 离线验证误报率由 `93.63%` 降至 `0.00%`、召回 `100%`）。
+2. **噪声引起跨轴承得分幅值压缩（已实现片上无监督 SNR 分档 LUT）**：如第 6.1 节量化所示，UORED 5 dB 下 `AUC` 升至 `0.9144`，但因白噪声平滑化令干净标定的单静态阈值偏保守（v1.0.0 单静态 HIL `F1 = 0.2353 / Rec = 13.3%`）。**工程落地**：已在固件 [`firmware/src/threshold.c`](../firmware/src/threshold.c) 与 [`training/train.py`](../training/train.py) 中实现零额外 FFT 的最安静 4 频带无监督底噪 SNR 估计与自动跨折分档 LUT 导出（含 CWRU 3 折 LOLO 与 UORED/XJTU 4 折 LOBO）。在不改动模型权重前提下，CWRU 3 hp 有效抗噪区间由 `-3 dB` 下探至 **`-6 dB`**（`-6 dB` FPR 由 `100.0%` 降至 `0.85%`、`F1 = 0.9981`）；UORED/XJTU 跨轴承 HIL 脱敏归档 JSON（`hil_{uored,xjtu}.json`）仍保留 v1.0.0 基线记录，待本地有原始数据时重跑 `verify_cross_dataset_hil.py` 刷新。
+3. **极端强噪声下 INT8 输入量化饱和（`-9 dB` 以下）**：启用片上 SNR 分档 LUT 后有效抗噪下限已推进至 `-6 dB`，但当环境白噪声达到 `-9 dB` 及以下时，Z-score 特征大面积超出 INT8 输入量化上下界产生饱和截断。若需在 `-9 dB` 以下极端噪声下工作，可将校准集扩展至低 SNR 或在瓶颈层采用 INT16 激活量化（CMSIS-NN `s16` 核）。
+4. **虚拟仿真与物理真板边界**：当前所有 STM32F407VG 资源、0 LSB 逐位一致性与周期结果均在 Renode 1.15.3 功能级虚拟仿真中验证，尚未在物理 STM32F407 Discovery/Nucleo 开发板上进行实机功耗、实时 DMA 中断抖动与 ADC 实采噪声闭环实测，后续接入真板时可复用同一套 ELF 固件与 `'VE'/'VC'` 双帧 UART 二进制协议。
 5. **Paderborn KAt 官网维护状态**：验证至本报告生成日，`groups.uni-paderborn.de/kat/BearingDataCenter` 返回 HTTP 503（官方维护通告预计至 `2027-01-04`）。仓库已完整实现并单元测试通过 [`training/datasets/paderborn.py`](../training/datasets/paderborn.py)（含 32 轴承目录、64k→12k 抗混叠抽取、3 组无泄漏旋转与 4 折 LOBO），官方镜像恢复后无需改代码即可直接接入。
 
 ---
@@ -261,7 +261,7 @@
 ## 8. 完全复现命令
 
 ```bash
-# 1. 运行全部 43 项单元测试（含零泄漏切分、Paderborn 解析、ADC 尺度不变性、门禁负向测试）
+# 1. 运行全部 51 项单元测试（含真实 threshold.c C-vs-Python 交叉校验、零泄漏切分、Paderborn 解析与门禁负向测试）
 python3 -m pytest -v tests/
 
 # 2. 复现 4 数据集 × 7 模型对比与 5 维消融（支持 --stage 分阶段断点续跑）

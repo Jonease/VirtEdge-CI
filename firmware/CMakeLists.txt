@@ -88,6 +88,7 @@ set(APP_SRCS
   src/board.c
   src/features.c
   src/inference.cc
+  src/threshold.c
   src/syscalls.c
   model/model_data.cc
 )

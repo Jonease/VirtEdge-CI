@@ -2,8 +2,9 @@
 """轻量看板静态服务 + 同源 HTTP/MQTT 适配层。
 
 默认静态托管 host/dashboard/；同时连接本地 Mosquitto (1883)，提供：
-  GET  /api/state?device=<dev>&since=<id>  返回设备状态、配置与增量推理事件
-  POST /api/cmd?device=<dev>               向 virtedge/<dev>/cmd 发布控制指令
+  GET  /api/state?device=<dev>&since=<id>  返回设备状态、配置、MCU 校准状态与增量推理事件
+  POST /api/cmd?device=<dev>               向 virtedge/<dev>/cmd 发布推流器控制指令
+  POST /api/mcu_cmd?device=<dev>           向 virtedge/<dev>/mcu_cmd 发布 MCU 自适应阈值控制指令
 
 当浏览器直连 ws://...:9001 被代理/防火墙阻断时，看板会自动回退到同源 HTTP 接口，
 后端仍与真实 Mosquitto / bridge.py / streamer.py / Renode 虚拟 MCU 实时交互。
@@ -65,6 +66,8 @@ class MqttStore:
                 "stream_ready": False,
                 "stream_cfg": None,
                 "stream_error": None,
+                "ctrl_ack": None,
+                "cal_done": None,
                 "next_id": 1,
                 "events": collections.deque(maxlen=self.max_events),
             }
@@ -91,6 +94,9 @@ class MqttStore:
             if kind == "stream_ready":
                 d["stream_ready"] = len(text) > 0
                 return
+            if kind in ("ctrl_ack", "cal_done") and not text:
+                d[kind] = None
+                return
             if not text:
                 return
             try:
@@ -105,6 +111,10 @@ class MqttStore:
                 d["stream_cfg"] = data
             elif kind == "stream_error":
                 d["stream_error"] = data
+            elif kind == "ctrl_ack":
+                d["ctrl_ack"] = data
+            elif kind == "cal_done":
+                d["cal_done"] = data
             elif kind == "inference":
                 eid = d["next_id"]
                 d["next_id"] += 1
@@ -123,12 +133,17 @@ class MqttStore:
                 "stream_ready": d["stream_ready"],
                 "stream_cfg": d["stream_cfg"],
                 "stream_error": d["stream_error"],
+                "ctrl_ack": d["ctrl_ack"],
+                "cal_done": d["cal_done"],
                 "last_id": d["next_id"] - 1,
                 "events": evts,
             }
 
     def send_cmd(self, dev: str, payload: dict) -> None:
         self.client.publish(f"virtedge/{dev}/cmd", json.dumps(payload, separators=(",", ":")), qos=1)
+
+    def send_mcu_cmd(self, dev: str, payload: dict) -> None:
+        self.client.publish(f"virtedge/{dev}/mcu_cmd", json.dumps(payload, separators=(",", ":")), qos=1)
 
 
 class DashboardHandler(http.server.SimpleHTTPRequestHandler):
@@ -161,7 +176,7 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/api/cmd":
+        if parsed.path in ("/api/cmd", "/api/mcu_cmd"):
             qs = urllib.parse.parse_qs(parsed.query)
             dev = qs.get("device", ["virtedge-01"])[0]
             length = int(self.headers.get("Content-Length", "0"))
@@ -173,7 +188,10 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
             except Exception as e:
                 self._send_json(400, {"error": str(e)})
                 return
-            self.store.send_cmd(dev, payload)
+            if parsed.path == "/api/mcu_cmd":
+                self.store.send_mcu_cmd(dev, payload)
+            else:
+                self.store.send_cmd(dev, payload)
             self._send_json(200, {"ok": True})
             return
         self._send_json(404, {"error": "not found"})

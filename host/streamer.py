@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""实时振动流推送器：从已入库的真实 3 hp 轴承波形中按选定工况与 SNR 动态打包二进制帧，
+"""实时振动流推送器：从已入库的真实 3 hp 轴承波形中按选定工况、SNR 与异构幅值偏移动态打包二进制帧，
 经 MQTT (virtedge/<device>/rx/frame) -> bridge.py -> Renode STM32F407 USART2 RX 推给虚拟 MCU 推理。
 
 同时订阅 virtedge/<device>/cmd，响应 Web 看板的实时控制：
   {"mode": "auto" | "normal" | "fault", "snr_db": null | 15 | 10 | 5 | 0 | -3 | -6,
-   "paused": false | true, "interval_ms": 250}
+   "asset_shift": 1.0, "paused": false | true, "interval_ms": 250}
 
 仅依赖 Python 标准库与 paho-mqtt，无需重新下载 CWRU 数据集即可本地与 Docker 运行。
 """
@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import pathlib
 import random
@@ -60,6 +59,21 @@ def load_3hp_clean_bank(vectors_c: pathlib.Path, golden_json: pathlib.Path) -> t
     return normal_bank, fault_bank
 
 
+def apply_asset_shift(samples: list[int], gain: float) -> list[int]:
+    """模拟异构轴承安装刚度/传感器灵敏度偏移（gain=1.0 时原样返回）。"""
+    if abs(gain - 1.0) < 1e-6:
+        return samples
+    out = []
+    for v in samples:
+        scaled = int(round(v * gain))
+        if scaled < -32768:
+            scaled = -32768
+        elif scaled > 32767:
+            scaled = 32767
+        out.append(scaled)
+    return out
+
+
 def inject_awgn(samples: list[int], snr_db: float | None, rng: random.Random) -> list[int]:
     """在 int16 ADC 域叠加固定底噪（以 0-2 hp 正常基线 RMS 为参考）。"""
     if snr_db is None:
@@ -94,6 +108,7 @@ def main() -> int:
     ap.add_argument("--golden", type=pathlib.Path, default=ROOT / "training" / "artifacts" / "golden.json")
     ap.add_argument("--mode", choices=("auto", "normal", "fault"), default="auto")
     ap.add_argument("--snr-db", type=float, default=None, help="环境底噪 SNR (dB)，省略表示干净信号")
+    ap.add_argument("--asset-shift", type=float, default=1.0, help="异构轴承幅值基线偏移倍率（默认 1.0）")
     ap.add_argument("--interval-ms", type=int, default=200, help="帧间等待毫秒数")
     ap.add_argument("--start-seq", type=int, default=1000)
     ap.add_argument("--count", type=int, default=0, help="发送帧数；0 表示持续运行")
@@ -110,6 +125,7 @@ def main() -> int:
     cfg = {
         "mode": args.mode,
         "snr_db": args.snr_db,
+        "asset_shift": max(0.25, min(4.0, float(args.asset_shift))),
         "paused": False,
         "interval_ms": max(0, args.interval_ms),
     }
@@ -153,6 +169,8 @@ def main() -> int:
                 if "snr_db" in data:
                     val = data["snr_db"]
                     cfg["snr_db"] = None if val in (None, "", "clean") else float(val)
+                if "asset_shift" in data and isinstance(data["asset_shift"], (int, float)):
+                    cfg["asset_shift"] = max(0.25, min(4.0, float(data["asset_shift"])))
                 if "paused" in data and isinstance(data["paused"], bool):
                     cfg["paused"] = data["paused"]
                 if "interval_ms" in data and isinstance(data["interval_ms"], (int, float)):
@@ -201,6 +219,7 @@ def main() -> int:
             with cfg_lock:
                 mode = cfg["mode"]
                 snr_db = cfg["snr_db"]
+                asset_shift = cfg["asset_shift"]
                 paused = cfg["paused"]
                 interval_ms = cfg["interval_ms"]
             if paused:
@@ -215,7 +234,8 @@ def main() -> int:
                 base_samples = fault_bank[f_idx % len(fault_bank)]
                 f_idx += 1
 
-            samples = inject_awgn(base_samples, snr_db, rng)
+            shifted = apply_asset_shift(base_samples, asset_shift)
+            samples = inject_awgn(shifted, snr_db, rng)
             sc_key = None if snr_db is None else int(round(snr_db))
             sc = SNR_TO_SC.get(sc_key, 1)
             frame = protocol.pack_frame(seq, samples, label=label, sc=sc)

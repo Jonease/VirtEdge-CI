@@ -85,3 +85,61 @@ def test_streamer_loads_3hp_bank_and_injects_awgn():
     assert labels[:12] == [0] * 12
     assert labels[12:20] == [1] * 8
     assert labels[20:25] == [0] * 5
+
+    # asset_shift 缩放与 int16 边界保护
+    assert streamer.apply_asset_shift(normal[0], 1.0) == normal[0]
+    shifted = streamer.apply_asset_shift([100, -200, 20000, -20000], 2.5)
+    assert shifted == [250, -500, 32767, -32768]
+
+
+def test_ctrl_frame_pack_unpack_and_mcu_cmd_json():
+    frame = protocol.pack_ctrl_frame(
+        seq=42, op=protocol.OP_CAL_START, flags=protocol.CAL_TARGET_ASSET_SNR,
+        param_u16=20, param_f0=6.0, param_f1=0.10, param_f2=0.02,
+    )
+    assert len(frame) == protocol.CTRL_FRAME_LEN == 24
+    assert frame[:2] == b"VC"
+    parsed = protocol.unpack_ctrl_frame(frame)
+    assert parsed["seq"] == 42
+    assert parsed["op"] == protocol.OP_CAL_START
+    assert parsed["flags"] == protocol.CAL_TARGET_ASSET_SNR
+    assert parsed["param_u16"] == 20
+    assert parsed["param_f0"] == pytest.approx(6.0)
+    assert parsed["param_f1"] == pytest.approx(0.10)
+    assert parsed["param_f2"] == pytest.approx(0.02)
+
+    bad_crc = bytearray(frame)
+    bad_crc[10] ^= 0xFF
+    with pytest.raises(ValueError, match="ctrl crc mismatch"):
+        protocol.unpack_ctrl_frame(bytes(bad_crc))
+
+    bad_magic = bytearray(frame)
+    bad_magic[1] = ord("E")
+    with pytest.raises(ValueError, match="bad ctrl magic"):
+        protocol.unpack_ctrl_frame(bytes(bad_magic))
+
+    # JSON 命令编码
+    f_mode = protocol.pack_mcu_cmd_json(7, {"op": "set_mode", "mode": "static"})
+    assert protocol.unpack_ctrl_frame(f_mode)["flags"] == protocol.THR_MODE_STATIC
+    f_cal = protocol.pack_mcu_cmd_json(8, {"op": "cal_start", "samples": 16, "target_mode": "asset"})
+    p_cal = protocol.unpack_ctrl_frame(f_cal)
+    assert p_cal["op"] == protocol.OP_CAL_START and p_cal["param_u16"] == 16 and p_cal["flags"] == protocol.CAL_TARGET_ASSET
+    f_rst = protocol.pack_mcu_cmd_json(9, {"op": "cal_reset"})
+    assert protocol.unpack_ctrl_frame(f_rst)["op"] == protocol.OP_CAL_RESET
+
+    with pytest.raises(ValueError, match="unsupported mcu_cmd op"):
+        protocol.pack_mcu_cmd_json(10, {"op": "drop_table"})
+
+
+def test_bridge_classifies_ctrl_ack_and_cal_done():
+    assert bridge.classify({
+        "ctrl_ack": True, "seq": 1, "op": 2, "ok": True, "mode": 3, "cal": 1,
+    }) == "ctrl_ack"
+    assert bridge.classify({
+        "ctrl_ack": True, "seq": 1, "op": 2, "ok": "yes", "mode": 3, "cal": 1,
+    }) is None
+    assert bridge.classify({
+        "cal_done": True, "seq": 1008, "mode": 3, "cal_n": 8, "alpha": 2.45,
+    }) == "cal_done"
+    assert bridge.classify({"cal_done": True, "seq": 1008}) is None
+
