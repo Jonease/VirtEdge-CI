@@ -35,7 +35,7 @@ Renode STM32F407VG ──► CMSIS-DSP 1024 点 RFFT (36 维特征) ──► TF
 | `renode/` | Renode 平台配置（`virtedge.repl`）、仿真启动脚本（`virtedge.resc`）和 Robot Framework HIL 测试（`virtedge.robot`） |
 | `host/` | 双帧二进制协议（`protocol.py`：2058 B `'VE'` 数据帧 + 24 B `'VC'` 控制帧）、双向串口↔MQTT 桥接（`bridge.py`）、实时振动推流与流控（`streamer.py`，支持 SNR 与异构基线偏移模拟）、同源 HTTP/MQTT 看板服务（`dashboard_server.py`）、实时看板（`dashboard/index.html`）、Mosquitto 配置（`mosquitto.conf`）与一键编排（`docker-compose.yml`） |
 | `tools/` | Flash/RAM/Arena 门限检查（`check_resources.py`）、Golden 与自适应阈值对齐评估（`evaluate.py`）、基线 Δ 对比报告生成（`render_report.py`）、跨数据集临时目录虚拟 HIL 验证器（`verify_cross_dataset_hil.py`）、对比/消融绘图脚本（`plot_benchmarks.py`）、自测与双向流式/校准端到端 MQTT 校验（`verify_e2e_mqtt.py`、`verify_e2e_stream.py`）与性能基线（`baseline.json`） |
-| `tests/` | `pytest` 单元测试与门禁负向测试（51 项）：覆盖片上自适应阈值（含宿主 `gcc -Werror` 编译真实 `threshold.c` 与 Python 逐帧交叉校验）、多数据集零泄漏切分、Paderborn `.mat` 解析、ADC 尺度不变性、`>1 LSB` 漂移、周期退化、分场景 F1 跌落、Flash/RAM/Arena 超限、CRC-16 错帧与 `'VE'/'VC'` 双帧协议 |
+| `tests/` | `pytest` 单元测试与门禁负向测试（51 项，由 41 个测试函数经参数化展开）：覆盖片上自适应阈值（含宿主 `gcc -Werror` 编译真实 `threshold.c` 与 Python 逐帧交叉校验）、多数据集零泄漏切分、Paderborn `.mat` 解析、ADC 尺度不变性、`>1 LSB` 漂移、周期退化、分场景 F1 跌落、Flash/RAM/Arena 超限、CRC-16 错帧与 `'VE'/'VC'` 双帧协议 |
 | `docs/` | 看板真实运行截图（`dashboard_live.png`）、完整多数据集对比与消融实验报告（[`benchmark_report.md`](docs/benchmark_report.md)）及 5 张高清图表（`figures/`） |
 | `.github/workflows/` | 自动虚拟 HIL CI（`ci.yml`，含 `pytest`、双向流式与在线校准 E2E、Job Summary 与 PR 基线 Δ 幂等评论）与手动重新训练工作流（`train.yml`） |
 

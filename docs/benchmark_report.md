@@ -6,7 +6,7 @@
 
 ## 1. 核心结论摘要
 
-1. **修复 CWRU 历史潜在泄漏并建立多数据集零泄漏协议**：发现并修复了原 `train.py` 中 `0–2 hp` LOLO 标定与 `ref_rms` 计算包含同域测试尾段 `[88%:100%]` 的轻微泄漏；全部 4 个数据集均落实“按物理轴承 / 按工况 / 按试验运行组严格互斥切分”，并配套 43 个 `pytest` 单元测试自动校验零重叠与协议边界。
+1. **修复 CWRU 历史潜在泄漏并建立多数据集零泄漏协议**：发现并修复了原 `train.py` 中 `0–2 hp` LOLO 标定与 `ref_rms` 计算包含同域测试尾段 `[88%:100%]` 的轻微泄漏；全部 4 个数据集均落实“按物理轴承 / 按工况 / 按试验运行组严格互斥切分”，并配套 51 项 `pytest` 单元测试（41 个测试函数，含参数化展开）自动校验零重叠、协议边界与片上自适应阈值对齐。
 2. **揭示单数据集评估的“算法幻觉”，确立 `AE-INT8` 的边缘部署帕累托优势**：
    - 离线重模型 `IForest-100`（`156.8 KB`）与 `OC-SVM(RBF)`（`35.4 KB`，`8,820 MACs`）在干净单一场景可获高分，但跨场景存在致命短板：`IForest-100` 在 CWRU `0 dB` 误报率飙升至 **`100%`**、在 UORED 跨轴承跌至 `AUC = 0.6962`、在 NASA IMS 自然失效几乎失效（`F1 = 0.0850`，漏报 3/4 自然失效轴承）；`OC-SVM(RBF)` 在 CWRU `0 dB` 误报率同样 **`100%`**、在 UORED 加入 `10 dB` 噪声后 `AUC` 骤降 `-0.097`（`0.848 → 0.751`）、在 XJTU 跨工况 `q99` 下 `F1 = 0.000`。
    - 超轻量 `Time-4D`（`0.08 KB`）依赖幅值跃升，在 CWRU `-3 dB` 误报率崩溃至 **`95.3%`**，并在 NASA IMS 44 天长寿自然失效 `Set 3 B3` 上完全漏报（`0.0 h`）；`PCA-6`（`1.0 KB`）在 NASA IMS `Set 1 B3` 上完全漏报（`0.0 h`）。
@@ -243,7 +243,7 @@
 
 ### 6.2 CI 自动化边界与离线归档说明
 
-- **GitHub Actions 每次 Push/PR 自动执行**：全部 43 项 `pytest` 单测（含 5 个数据集的零泄漏切分与 Paderborn `.mat` 解析校验）、CWRU 默认 STM32F407VG 固件编译、Renode 1.15.3 Robot HIL、Flash/RAM/Arena 门禁、Golden 对齐与周期回归，以及双向 MQTT + UART RX 流式 E2E。
+- **GitHub Actions 每次 Push/PR 自动执行**：全部 51 项 `pytest` 单测（41 个测试函数，含参数化展开；覆盖 5 个数据集的零泄漏切分、Paderborn `.mat` 解析及真实 `threshold.c` C-vs-Python 交叉校验）、CWRU 默认 STM32F407VG 固件编译、Renode 1.15.3 Robot HIL、Flash/RAM/Arena 门禁、Golden 与阈值对齐及周期回归，以及双向 MQTT + UART RX 流式/在线校准 E2E。
 - **本地离线运行并入库脱敏汇总产物**：4 数据集 × 7 模型基准 + 5 维消融（[`benchmark_results.json`](../training/artifacts/benchmark_results.json)，10 阶段累计耗时 `3,209.8 s`）与 UORED/XJTU 跨轴承 Renode HIL 指标（[`hil_uored.json`](../training/artifacts/hil_uored.json)、[`hil_xjtu.json`](../training/artifacts/hil_xjtu.json)）。不在 GitHub Actions 每次运行在线重跑的原因是：总原始数据超过 6 GB、UORED 托管于 Mendeley 需浏览器交互下载、XJTU-SY 未声明开源再分发许可不得提交原始波形入库。
 
 ---
