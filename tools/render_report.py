@@ -211,11 +211,17 @@ def render_report(
                 f"→ {_status_badge(e2e_mqtt.get('passed'))}"
             )
         if e2e_stream is not None:
+            extra_s = ""
+            if "snr_lut_ok" in e2e_stream or "asset_cal_ok" in e2e_stream:
+                extra_s = (
+                    f"，SNR LUT 切换={e2e_stream.get('snr_lut_ok')}，"
+                    f"按设备在线校准={e2e_stream.get('asset_cal_ok')}"
+                )
             lines.append(
                 f"- **UART RX 双向流式**（设备 `{e2e_stream.get('device')}`）："
                 f"CRC 错帧拦截={e2e_stream.get('crc_error_rejected')}，"
                 f"流式回包 **{e2e_stream.get('stream_received')} / {e2e_stream.get('stream_sent')}**，"
-                f"最大偏差 **{e2e_stream.get('max_q_out_diff')} LSB** "
+                f"最大偏差 **{e2e_stream.get('max_q_out_diff')} LSB**{extra_s} "
                 f"→ {_status_badge(e2e_stream.get('passed'))}"
             )
         lines.append("")

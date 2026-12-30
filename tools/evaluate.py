@@ -104,6 +104,8 @@ def parse_uart(path: pathlib.Path):
             summary = obj
         elif obj.get("stream_ready") is True:
             continue
+        elif obj.get("ctrl_ack") is True or obj.get("cal_done") is True:
+            continue
         elif obj.get("stream") is True:
             continue
         elif "seq" in obj:
@@ -229,6 +231,9 @@ def main() -> int:
     q_total = 0
     q_exact = 0
     max_score_diff = 0.0
+    max_thr_diff = 0.0
+    max_snr_diff = 0.0
+    thr_checked = 0
     dec_matches = 0
     sc_mismatch = 0
 
@@ -260,6 +265,15 @@ def main() -> int:
         sd = abs(float(r["score"]) - float(g["score"]))
         if sd > max_score_diff:
             max_score_diff = sd
+        if "threshold" in g and "thr" in r:
+            td = abs(float(r["thr"]) - float(g["threshold"]))
+            if td > max_thr_diff:
+                max_thr_diff = td
+            thr_checked += 1
+        if "snr_db" in g and "snr" in r:
+            snd = abs(float(r["snr"]) - float(g["snr_db"]))
+            if snd > max_snr_diff:
+                max_snr_diff = snd
         if bool(r["anomaly"]) == bool(g["anomaly"]):
             dec_matches += 1
 
@@ -302,6 +316,8 @@ def main() -> int:
         {"name": "f1", "value": det["f1"], "limit": args.min_f1, "ok": det["f1"] >= args.min_f1},
         {"name": "auc", "value": det["auc"], "limit": args.min_auc, "ok": det["auc"] >= args.min_auc},
     ]
+    if thr_checked > 0:
+        checks.append({"name": "max_thr_diff", "value": round(max_thr_diff, 6), "limit": 1e-3, "ok": max_thr_diff <= 1e-3})
 
     by_scenario = []
     for sc_id in sorted(by_sc_raw.keys()):
@@ -353,6 +369,8 @@ def main() -> int:
             "max_q_out_diff": max_q_diff,
             "q_out_exact_rate": q_exact / q_total if q_total else 0.0,
             "max_score_diff": max_score_diff,
+            "max_thr_diff": max_thr_diff,
+            "max_snr_diff": max_snr_diff,
             "decision_match_rate": dec_matches / len(rows) if rows else 0.0,
         },
         "detection": det,

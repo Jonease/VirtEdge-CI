@@ -37,6 +37,7 @@ import baselines as B  # noqa: E402
 import cwru  # noqa: E402
 import features as F  # noqa: E402
 import metrics_util as M  # noqa: E402
+import threshold as TH  # noqa: E402
 from datasets import base as ds_base, cwru_ds, uored as uored_ds, xjtu as xjtu_ds  # noqa: E402
 
 ROOT = _TRAINING_DIR.parent
@@ -51,6 +52,8 @@ TEST_LOAD = cwru_ds.TEST_LOAD
 AUG_SNRS = (15, 10, 5)
 AUG_GAIN_JITTER = 0.12
 EVAL_SNRS: tuple[int | None, ...] = (None, 15, 10, 5, 0, -3, -6, -9)
+LUT_SNRS_CWRU: tuple[int | None, ...] = (None, 10, 5, 0, -3, -6)
+LUT_SNRS_CROSS_BEARING: tuple[int | None, ...] = (None, 10, 5, 0)
 
 # 嵌入虚拟 MCU 的多场景测试套件：5 场景 × 60 条（正常 30 + 故障 30）= 300 条
 MCU_SCENARIOS = [
@@ -121,24 +124,34 @@ def calibrate_lolo_thresholds(
     epochs: int,
     *,
     adc_range: float = 16.0,
-) -> tuple[float, float, dict]:
+    lut_snrs: tuple[int | None, ...] = LUT_SNRS_CWRU,
+) -> tuple[float, float, dict, TH.ThresholdConfig]:
     """严格无泄漏 3 折 LOLO 交叉验证（绝不触碰后 12% 同域测试段与 3 hp）：
 
     每折留出负载 hold ∈ {0, 1, 2}：
       - 仅用其余两负载的 [0:75%] 计算该折 ref_rms_fold、归一化统计量、代表集并训练；
       - 用其余两负载的 [75%:88%] 做该折早停验证；
-      - 在留出负载 hold 的 [0:88%]（训练+验证段，严格排除 [88%:100%] 同域测试段）上打分。
+      - 在留出负载 hold 的 [0:88%]（训练+验证段，严格排除 [88%:100%] 同域测试段）上打分，
+        同时按 lut_snrs 分档记录无监督估计 SNR 与跨负载 q99，用于构建片上 SNR LUT。
     """
     rng = np.random.default_rng(SEED + 101)
     int8_all, float_all = [], []
+    bin_scores: dict[int | None, list[np.ndarray]] = {s: [] for s in lut_snrs}
+    bin_est_snrs: dict[int | None, list[float]] = {s: [] for s in lut_snrs}
     folds = {}
     lolo_epochs = min(epochs, 120)
+
+    ref_rms_global = float(
+        np.mean([np.sqrt(np.mean(norm_train[l].astype(np.float64) ** 2)) for l in TRAIN_LOADS])
+    )
+    ref_floor_global = TH.ref_noise_band_log10(ref_rms_global, adc_range)
 
     for hold in TRAIN_LOADS:
         other_loads = [l for l in TRAIN_LOADS if l != hold]
         ref_rms_fold = float(
             np.mean([np.sqrt(np.mean(norm_train[l].astype(np.float64) ** 2)) for l in other_loads])
         )
+        ref_floor_fold = TH.ref_noise_band_log10(ref_rms_fold, adc_range)
         tr_w = np.concatenate([F.windows(norm_train[l], 256) for l in other_loads])
         va_w = np.concatenate([F.windows(norm_val[l], 512) for l in other_loads])
         # 留出折仅用 [0:75%] 与 [75%:88%]（分别开窗，避免拼接边界），绝不使用 [88%:100%]
@@ -166,10 +179,19 @@ def calibrate_lolo_thresholds(
             callbacks=[tf.keras.callbacks.EarlyStopping(patience=20, restore_best_weights=True)],
         )
 
+        runner_f = Int8Runner(quantize(m, Z_tr))
         sc_f = float_scores(m, Z_ho)
-        sc_q = Int8Runner(quantize(m, Z_tr)).scores(Z_ho)
+        sc_q = runner_f.scores(Z_ho)
         float_all.append(sc_f)
         int8_all.append(sc_q)
+
+        # 按 SNR 档位分别统计无泄漏留出折分数与片上无监督估算 SNR
+        for s in lut_snrs:
+            X_s = featurize_int16(apply_env(ho_w, ref_rms_fold, s, rng, adc_range=adc_range))
+            Z_s = ((X_s - mu_f) * inv_f).astype(np.float32)
+            bin_scores[s].append(runner_f.scores(Z_s))
+            bin_est_snrs[s].extend(TH.estimate_snr_db(feat, ref_floor_fold) for feat in X_s)
+
         folds[f"hold_{hold}hp"] = {
             "ref_rms_fold_g": ref_rms_fold,
             "n_hold_windows": int(len(ho_w)),
@@ -182,14 +204,25 @@ def calibrate_lolo_thresholds(
 
     thr_int8 = float(np.quantile(np.concatenate(int8_all), THRESHOLD_QUANTILE))
     thr_float = float(np.quantile(np.concatenate(float_all), THRESHOLD_QUANTILE))
+    bin_thrs = [float(np.quantile(np.concatenate(bin_scores[s]), THRESHOLD_QUANTILE)) for s in lut_snrs]
+    thr_cfg = TH.build_snr_lut_from_calibration(
+        lut_snrs,
+        [bin_est_snrs[s] for s in lut_snrs],
+        bin_thrs,
+        thr_int8,
+        ref_floor_global,
+    )
     print(f"LOLO q{int(THRESHOLD_QUANTILE*100)} thresholds -> int8={thr_int8:.4f}, float={thr_float:.4f}")
+    print("LOLO SNR LUT ->", [(lbl, round(mdb, 2), round(t, 4))
+                              for lbl, mdb, t in zip(thr_cfg.lut_labels, thr_cfg.lut_min_db, thr_cfg.lut_thr)])
     return thr_int8, thr_float, {
         "method": "leave_one_load_out_leak_free",
         "excludes_in_domain_test_tail": True,
         "folds": folds,
         "threshold_int8": thr_int8,
         "threshold_float": thr_float,
-    }
+        "snr_lut": thr_cfg.to_dict(),
+    }, thr_cfg
 
 
 def stratified_fault_indices(meta: list[tuple], n_total: int, rng: np.random.Generator) -> np.ndarray:
@@ -232,6 +265,7 @@ def export_c(
     labels: np.ndarray,
     scenarios: np.ndarray,
     n_scenarios: int,
+    thr_cfg: TH.ThresholdConfig | None = None,
 ):
     fw_model_dir.mkdir(parents=True, exist_ok=True)
     hdr = "/* 由 training/train.py 自动生成，请勿手改。 */\n"
@@ -242,6 +276,19 @@ def export_c(
         f"alignas(16) const unsigned char g_model_data[] = {{\n{c_array(tflite, 16, '0x{:02x}')}\n}};\n"
         f"const unsigned int g_model_data_len = {len(tflite)};\n")
 
+    lut_block = ""
+    if thr_cfg is not None and thr_cfg.lut_thr:
+        lut_n = len(thr_cfg.lut_thr)
+        lut_block = (
+            "\n/* 无监督频谱底噪 SNR 分档阈值查找表（由无泄漏跨折健康窗自动标定） */\n"
+            f"#define VE_REF_NOISE_BAND_LOG10 {f32(thr_cfg.ref_noise_band_log10)}\n"
+            f"#define VE_SNR_LUT_N {lut_n}\n"
+            f"static const float VE_SNR_LUT_MIN_DB[VE_SNR_LUT_N] = {{\n"
+            f"{c_array([f32(v) for v in thr_cfg.lut_min_db], 6)}\n}};\n"
+            f"static const float VE_SNR_LUT_THR[VE_SNR_LUT_N] = {{\n"
+            f"{c_array([f32(v) for v in thr_cfg.lut_thr], 6)}\n}};\n"
+        )
+
     (fw_model_dir / "model_config.h").write_text(
         hdr + "#pragma once\n\n"
         f"#define VE_N_FEATURES {F.N_FEATURES}\n"
@@ -249,7 +296,8 @@ def export_c(
         f"#define VE_OUTPUT_SCALE {f32(runner.out_scale)}\n#define VE_OUTPUT_ZP {runner.out_zp}\n"
         f"#define VE_THRESHOLD {f32(thr)}\n#define VE_Z_CLAMP {f32(Z_CLAMP)}\n\n"
         f"static const float VE_FEAT_MEAN[VE_N_FEATURES] = {{\n{c_array([f32(v) for v in mu], 6)}\n}};\n"
-        f"static const float VE_FEAT_INV_STD[VE_N_FEATURES] = {{\n{c_array([f32(v) for v in inv_sigma], 6)}\n}};\n")
+        f"static const float VE_FEAT_INV_STD[VE_N_FEATURES] = {{\n{c_array([f32(v) for v in inv_sigma], 6)}\n}};\n"
+        + lut_block)
 
     (fw_model_dir / "test_vectors.h").write_text(
         hdr + "#pragma once\n#include <stdint.h>\n\n"
@@ -266,6 +314,20 @@ def export_c(
         f"const int16_t g_test_vectors[VE_N_TEST_VECTORS][VE_WINDOW] = {{\n{rows}\n}};\n"
         f"const uint8_t g_test_labels[VE_N_TEST_VECTORS] = {{\n{c_array(labels, 32)}\n}};\n"
         f"const uint8_t g_test_scenarios[VE_N_TEST_VECTORS] = {{\n{c_array(scenarios, 32)}\n}};\n")
+
+
+def _metrics_from_preds(y: np.ndarray, scores: np.ndarray, preds: np.ndarray) -> dict:
+    base = compute_metrics(y, scores, float(np.median(scores)))
+    tp = int((preds & (y == 1)).sum())
+    fp = int((preds & (y == 0)).sum())
+    tn = int((~preds & (y == 0)).sum())
+    fn = int((~preds & (y == 1)).sum())
+    prec = tp / (tp + fp) if (tp + fp) else 0.0
+    rec = tp / (tp + fn) if (tp + fn) else 0.0
+    f1 = 2.0 * prec * rec / (prec + rec) if (prec + rec) else 0.0
+    fpr = fp / (fp + tn) if (fp + tn) else 0.0
+    base.update({"f1": f1, "precision": prec, "recall": rec, "fpr": fpr})
+    return base
 
 
 # ----------------------------------------------------------------------------- CWRU 完整流程
@@ -296,8 +358,8 @@ def run_cwru(data_dir: pathlib.Path, art_dir: pathlib.Path, fw_dir: pathlib.Path
         f"ref_normal_rms(0-2hp train[:75%])={ref_rms:.4f} g"
     )
 
-    # 1. 严格无泄漏 LOLO 阈值标定（仅用 0/1/2 hp [0:88%]，绝不触碰 [88%:100%] 同域测试与 3 hp）
-    thr_int8, thr_float, lolo_info = calibrate_lolo_thresholds(norm_train, norm_val, epochs)
+    # 1. 严格无泄漏 LOLO 阈值与 SNR LUT 标定（仅用 0/1/2 hp [0:88%]，绝不触碰 [88%:100%] 同域测试与 3 hp）
+    thr_int8, thr_float, lolo_info, thr_cfg = calibrate_lolo_thresholds(norm_train, norm_val, epochs)
 
     # 2. 最终模型：训练用 [0:75%]，早停用 [75%:88%]，同域测试用 [88%:100%]，3 hp 完整留出
     tr_n = np.concatenate([F.windows(norm_train[l], 256) for l in TRAIN_LOADS])
@@ -326,18 +388,25 @@ def run_cwru(data_dir: pathlib.Path, art_dir: pathlib.Path, fw_dir: pathlib.Path
     (art_dir / "model.tflite").write_bytes(tflite)
     runner = Int8Runner(tflite)
 
-    # 3. 全量评估：同域 clean + 跨负载 3 hp 多档 SNR 压力曲线（float32 vs INT8）
+    # 3. 全量评估：同域 clean + 跨负载 3 hp 多档 SNR 压力曲线（float32 vs INT8 静态 vs INT8 SNR LUT）
     def eval_regime(wn_f: np.ndarray, wf_f: np.ndarray, snr_db: int | None, meta: list[tuple] | None = None):
         r = np.random.default_rng(SEED + 500 + (0 if snr_db is None else int((snr_db + 30) * 10)))
-        Zn = ((featurize_int16(apply_env(wn_f, ref_rms, snr_db, r)) - mu) * inv_sigma).astype(np.float32)
-        Zf = ((featurize_int16(apply_env(wf_f, ref_rms, snr_db, r)) - mu) * inv_sigma).astype(np.float32)
-        Z = np.concatenate([Zn, Zf])
-        y = np.concatenate([np.zeros(len(Zn)), np.ones(len(Zf))]).astype(int)
+        Xn = featurize_int16(apply_env(wn_f, ref_rms, snr_db, r))
+        Xf = featurize_int16(apply_env(wf_f, ref_rms, snr_db, r))
+        X_all = np.concatenate([Xn, Xf])
+        Z = ((X_all - mu) * inv_sigma).astype(np.float32)
+        y = np.concatenate([np.zeros(len(Xn)), np.ones(len(Xf))]).astype(int)
         sf = float_scores(model, Z)
         sq = runner.scores(Z)
-        res = {"float": compute_metrics(y, sf, thr_float), "int8": compute_metrics(y, sq, thr_int8)}
+        ctrl = TH.AdaptiveThresholdController(thr_cfg, TH.THR_MODE_SNR_LUT)
+        lut_preds = np.array([ctrl.evaluate(feat, float(sc)).anomaly for feat, sc in zip(X_all, sq)], dtype=bool)
+        res = {
+            "float": compute_metrics(y, sf, thr_float),
+            "int8": compute_metrics(y, sq, thr_int8),
+            "int8_snr_lut": _metrics_from_preds(y, sq, lut_preds),
+        }
         if meta is not None:
-            pf = sq[len(Zn):] > thr_int8
+            pf = sq[len(Xn):] > thr_int8
             res["int8_recall_per_fault"] = {
                 f"{cls}{dia:03d}": float(pf[np.array([c == cls and d == dia for _, c, d, _ in meta])].mean())
                 for cls in ("IR", "B", "OR") for dia in (7, 14, 21)
@@ -372,11 +441,13 @@ def run_cwru(data_dir: pathlib.Path, art_dir: pathlib.Path, fw_dir: pathlib.Path
     order = mcu_rng.permutation(len(vecs))
     vecs, labels, scenarios = vecs[order], labels[order], scenarios[order]
 
+    lut_ctrl = TH.AdaptiveThresholdController(thr_cfg, TH.THR_MODE_SNR_LUT)
     golden = []
     for i, (w, lab, sc_id) in enumerate(zip(vecs, labels, scenarios)):
         f = F.extract(w)
         z = ((f - mu) * inv_sigma).astype(np.float32)
         q_in, q_out, score = runner.run(z)
+        dec = lut_ctrl.evaluate(f, float(score))
         golden.append({
             "seq": i,
             "scenario_id": int(sc_id),
@@ -386,14 +457,18 @@ def run_cwru(data_dir: pathlib.Path, art_dir: pathlib.Path, fw_dir: pathlib.Path
             "q_in": q_in.tolist(),
             "q_out": q_out.tolist(),
             "score": float(score),
-            "anomaly": bool(score > thr_int8),
+            "snr_db": round(float(dec.snr_db), 2),
+            "snr_bin": int(dec.snr_bin),
+            "threshold": float(dec.threshold),
+            "anomaly": bool(dec.anomaly),
         })
 
     g_scores = np.array([g["score"] for g in golden])
+    g_preds = np.array([g["anomaly"] for g in golden], dtype=bool)
     mcu_by_scenario = {}
     for sc in MCU_SCENARIOS:
         idx = [g["seq"] for g in golden if g["scenario_id"] == sc["id"]]
-        mcu_by_scenario[sc["name"]] = compute_metrics(labels[idx].astype(int), g_scores[idx], thr_int8)
+        mcu_by_scenario[sc["name"]] = _metrics_from_preds(labels[idx].astype(int), g_scores[idx], g_preds[idx])
 
     out = {
         "dataset": "cwru",
@@ -410,6 +485,7 @@ def run_cwru(data_dir: pathlib.Path, art_dir: pathlib.Path, fw_dir: pathlib.Path
         },
         "lolo_calibration": lolo_info,
         "threshold": thr_int8,
+        "snr_lut": thr_cfg.to_dict(),
         "counts": {
             "train_normal_raw": len(tr_n),
             "train_normal_aug": len(Z_tr),
@@ -424,7 +500,7 @@ def run_cwru(data_dir: pathlib.Path, art_dir: pathlib.Path, fw_dir: pathlib.Path
         "params": int(model.count_params()),
         "in_domain_0_2hp_clean": in_domain_eval,
         "cross_load_3hp_snr_sweep": snr_sweep,
-        "mcu_vectors_overall": compute_metrics(labels.astype(int), g_scores, thr_int8),
+        "mcu_vectors_overall": _metrics_from_preds(labels.astype(int), g_scores, g_preds),
         "mcu_vectors_by_scenario": mcu_by_scenario,
         "quant": {
             "in_scale": float(runner.in_scale), "in_zp": runner.in_zp,
@@ -434,17 +510,22 @@ def run_cwru(data_dir: pathlib.Path, art_dir: pathlib.Path, fw_dir: pathlib.Path
     (art_dir / "metrics.json").write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n")
     (art_dir / "golden.json").write_text(json.dumps({
         "threshold": thr_int8,
+        "snr_lut": thr_cfg.to_dict(),
         "scenarios": MCU_SCENARIOS,
         "vectors": golden,
     }))
-    export_c(fw_dir, tflite, mu, inv_sigma, runner, thr_int8, vecs, labels, scenarios, len(MCU_SCENARIOS))
+    export_c(
+        fw_dir, tflite, mu, inv_sigma, runner, thr_int8, vecs, labels, scenarios,
+        len(MCU_SCENARIOS), thr_cfg=thr_cfg,
+    )
 
-    print("\n=== Cross-load 3 hp SNR sweep (INT8, leak-free) ===")
+    print("\n=== Cross-load 3 hp SNR sweep (INT8 static vs SNR LUT, leak-free) ===")
     for k, v in snr_sweep.items():
         m = v["int8"]
-        print(f"  {k:6s} | AUC={m['auc']:.4f} pAUC01={m['pauc_01']:.4f} F1={m['f1']:.4f} "
-              f"P={m['precision']:.4f} R={m['recall']:.4f} FPR={m['fpr']:.4f}")
-    print("\n=== MCU 300-vector suite (INT8) ===")
+        ml = v["int8_snr_lut"]
+        print(f"  {k:6s} | AUC={m['auc']:.4f} | Static F1={m['f1']:.4f} FPR={m['fpr']:.4f} | "
+              f"LUT F1={ml['f1']:.4f} R={ml['recall']:.4f} FPR={ml['fpr']:.4f}")
+    print("\n=== MCU 300-vector suite (INT8 SNR LUT) ===")
     for name, m in mcu_by_scenario.items():
         print(f"  {name:24s} | AUC={m['auc']:.4f} F1={m['f1']:.4f} P={m['precision']:.4f} R={m['recall']:.4f} FPR={m['fpr']:.4f}")
 
@@ -459,7 +540,7 @@ def run_cross_bearing_hil_export(
     fold_idx: int = 0,
     adc_range: float | None = None,
 ) -> None:
-    """为 XJTU-SY 或 UORED-VAFCLS 导出跨轴承 INT8 模型与 120 窗虚拟 HIL 验证向量。"""
+    """为 XJTU-SY 或 UORED-VAFCLS 导出跨轴承 INT8 模型、无监督 SNR LUT 与 120 窗虚拟 HIL 验证向量。"""
     rng = np.random.default_rng(SEED)
     if dataset == "xjtu":
         adc_r = adc_range or 64.0
@@ -504,30 +585,48 @@ def run_cross_bearing_hil_export(
         parts = [F.windows(s, hop) for b in bearing_ids for s in src[b]]
         return np.concatenate([p for p in parts if len(p) > 0])
 
-    # 4 折稳健分折中位 LOBO q95 无监督阈值标定（仅用训练+验证轴承，抵御跨轴承极端基线漂移）
-    int8_lobo = []
+    # 4 折稳健分折中位 LOBO q95 无监督阈值 + 分档 SNR LUT 标定（仅用训练+验证轴承，抵御跨轴承基线漂移与噪声压缩）
+    lobo_bin_scores: dict[int | None, list[np.ndarray]] = {s: [] for s in LUT_SNRS_CROSS_BEARING}
+    lobo_bin_snrs: dict[int | None, list[float]] = {s: [] for s in LUT_SNRS_CROSS_BEARING}
     cal_epochs = min(epochs, 70)
     for g_idx, hold_grp in enumerate(fold["lobo_groups"]):
         other_b = [b for j, grp in enumerate(fold["lobo_groups"]) if j != g_idx for b in grp]
         tr_w = collect_w(other_b, sigs_h, 1024)
         ho_w = collect_w(hold_grp, sigs_h, 1024)
         ref_f = float(np.sqrt(np.mean(tr_w.astype(np.float64) ** 2)))
+        ref_floor_f = TH.ref_noise_band_log10(ref_f, adc_r)
         X_tr = make_augmented_features(tr_w, ref_f, rng, adc_range=adc_r)
         mu_f = X_tr.mean(axis=0).astype(np.float32)
         inv_f = (1.0 / (X_tr.std(axis=0) + 1e-6)).astype(np.float32)
         Z_tr = ((X_tr - mu_f) * inv_f).astype(np.float32)
-        X_ho = featurize_int16(apply_env(ho_w, ref_f, None, adc_range=adc_r))
-        Z_ho = ((X_ho - mu_f) * inv_f).astype(np.float32)
         m = build_model()
         m.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss="mse", steps_per_execution=16)
         m.fit(Z_tr, Z_tr, epochs=cal_epochs, batch_size=256, verbose=0, shuffle=True)
-        int8_lobo.append(Int8Runner(quantize(m, Z_tr)).scores(Z_ho))
+        runner_f = Int8Runner(quantize(m, Z_tr))
+        for s in LUT_SNRS_CROSS_BEARING:
+            X_ho = featurize_int16(apply_env(ho_w, ref_f, s, rng, adc_range=adc_r))
+            Z_ho = ((X_ho - mu_f) * inv_f).astype(np.float32)
+            lobo_bin_scores[s].append(runner_f.scores(Z_ho))
+            lobo_bin_snrs[s].extend(TH.estimate_snr_db(feat, ref_floor_f) for feat in X_ho)
         tf.keras.backend.clear_session()
-    thr_int8 = float(np.median([np.quantile(sc, 0.95) for sc in int8_lobo]))
+
+    bin_thrs = [
+        float(np.median([np.quantile(sc, 0.95) for sc in lobo_bin_scores[s]]))
+        for s in LUT_SNRS_CROSS_BEARING
+    ]
+    thr_int8 = bin_thrs[0]  # clean 档作为静态回退阈值
 
     tr_w = collect_w(fold["train_bearings"], sigs_h, 1024)
     va_w = collect_w(fold["val_bearings"], sigs_h, 1024)
     ref_rms = float(np.sqrt(np.mean(tr_w.astype(np.float64) ** 2)))
+    ref_floor = TH.ref_noise_band_log10(ref_rms, adc_r)
+    thr_cfg = TH.build_snr_lut_from_calibration(
+        LUT_SNRS_CROSS_BEARING,
+        [lobo_bin_snrs[s] for s in LUT_SNRS_CROSS_BEARING],
+        bin_thrs,
+        thr_int8,
+        ref_floor,
+    )
     X_tr = make_augmented_features(tr_w, ref_rms, rng, adc_range=adc_r)
     X_va = make_augmented_features(va_w, ref_rms, rng, adc_range=adc_r)
     mu = X_tr.mean(axis=0).astype(np.float32)
@@ -567,11 +666,13 @@ def run_cross_bearing_hil_export(
     order = rng.permutation(len(vecs))
     vecs, labels, scenarios = vecs[order], labels[order], scenarios[order]
 
+    lut_ctrl = TH.AdaptiveThresholdController(thr_cfg, TH.THR_MODE_SNR_LUT)
     golden = []
     for i, (w, lab, sc_id) in enumerate(zip(vecs, labels, scenarios)):
         f = F.extract(w)
         z = ((f - mu) * inv_sigma).astype(np.float32)
         q_in, q_out, score = runner.run(z)
+        dec = lut_ctrl.evaluate(f, float(score))
         golden.append({
             "seq": i,
             "scenario_id": int(sc_id),
@@ -581,20 +682,29 @@ def run_cross_bearing_hil_export(
             "q_in": q_in.tolist(),
             "q_out": q_out.tolist(),
             "score": float(score),
-            "anomaly": bool(score > thr_int8),
+            "snr_db": round(float(dec.snr_db), 2),
+            "snr_bin": int(dec.snr_bin),
+            "threshold": float(dec.threshold),
+            "anomaly": bool(dec.anomaly),
         })
 
     (art_dir / "golden.json").write_text(json.dumps({
         "dataset": dataset,
         "adc_range": adc_r,
         "threshold": thr_int8,
+        "snr_lut": thr_cfg.to_dict(),
         "scenarios": scenarios_spec,
         "vectors": golden,
     }))
-    export_c(fw_dir, tflite, mu, inv_sigma, runner, thr_int8, vecs, labels, scenarios, len(scenarios_spec))
+    export_c(
+        fw_dir, tflite, mu, inv_sigma, runner, thr_int8, vecs, labels, scenarios,
+        len(scenarios_spec), thr_cfg=thr_cfg,
+    )
     g_scores = np.array([g["score"] for g in golden])
-    ov = compute_metrics(labels.astype(int), g_scores, thr_int8)
+    g_preds = np.array([g["anomaly"] for g in golden], dtype=bool)
+    ov = _metrics_from_preds(labels.astype(int), g_scores, g_preds)
     print(f"[{dataset}] HIL export ready -> {fw_dir} | thr={thr_int8:.4f} | "
+          f"LUT={[(l, round(t, 4)) for l, t in zip(thr_cfg.lut_labels, thr_cfg.lut_thr)]} | "
           f"AUC={ov['auc']:.4f} F1={ov['f1']:.4f} R={ov['recall']:.4f} FPR={ov['fpr']:.4f}")
 
 

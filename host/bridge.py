@@ -9,8 +9,11 @@ Renode 把 USART2 暴露成 TCP 服务端（默认 3456）。本程序连接该�
     virtedge/<device>/summary       自测汇总（retained）
     virtedge/<device>/stream_ready  进入 UART RX 流式模式信号（retained）
     virtedge/<device>/stream_error  流式帧校验/推理错误
+    virtedge/<device>/ctrl_ack      控制帧确认与当前阈值状态（retained）
+    virtedge/<device>/cal_done      按设备基线校准完成事件（retained）
 - 下行（MQTT -> MCU RX）：订阅
-    virtedge/<device>/rx/frame      原始 2058 字节二进制振动帧，直接写入 USART2 RX
+    virtedge/<device>/rx/frame      原始 2058 B 振动帧或 24 B 控制帧，直接写入 USART2 RX
+    virtedge/<device>/mcu_cmd       JSON 控制指令，自动打包为 24 B 'VC' 控制帧写入 USART2 RX
 
 CI 中可用 --exit-on-done 在收到汇总行后退出，并用 --log 保存原始串口输出。
 """
@@ -19,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import pathlib
 import socket
 import sys
 import threading
@@ -26,11 +30,18 @@ import time
 
 import paho.mqtt.client as mqtt
 
+HERE = pathlib.Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import protocol  # noqa: E402
+
 INFERENCE_FIELDS = {"seq": int, "label": int, "score": (int, float), "anomaly": bool,
                     "feat_cyc": int, "inf_cyc": int, "q_out": list}
 BOOT_FIELDS = {"fw": str, "n": int, "threshold": (int, float), "clk": str, "cpu_hz": int}
 DONE_FIELDS = {"n": int, "tp": int, "fp": int, "tn": int, "fn": int, "inf_cyc_avg": int}
 STREAM_READY_FIELDS = {"frame_bytes": int}
+CTRL_ACK_FIELDS = {"seq": int, "op": int, "ok": bool, "mode": int, "cal": int}
+CAL_DONE_FIELDS = {"seq": int, "mode": int, "cal_n": int, "alpha": (int, float)}
 
 
 def classify(msg: dict) -> str | None:
@@ -43,6 +54,10 @@ def classify(msg: dict) -> str | None:
         kind, spec = "summary", DONE_FIELDS
     elif msg.get("stream_ready") is True:
         kind, spec = "stream_ready", STREAM_READY_FIELDS
+    elif msg.get("ctrl_ack") is True:
+        kind, spec = "ctrl_ack", CTRL_ACK_FIELDS
+    elif msg.get("cal_done") is True:
+        kind, spec = "cal_done", CAL_DONE_FIELDS
     elif msg.get("stream") is True and "error" in msg:
         return "stream_error" if isinstance(msg["error"], str) else None
     elif "seq" in msg:
@@ -159,27 +174,53 @@ def main() -> int:
 
     base = f"virtedge/{args.device}"
     rx_topic = f"{base}/rx/frame"
+    mcu_cmd_topic = f"{base}/mcu_cmd"
     sock_lock = threading.Lock()
     uart_sock: list[socket.socket | None] = [None]
+    ctrl_seq = [1]
     stats = {"boot": 0, "inference": 0, "summary": 0, "stream_ready": 0,
-             "stream_error": 0, "rx_frames": 0, "invalid": 0}
+             "stream_error": 0, "ctrl_ack": 0, "cal_done": 0,
+             "rx_frames": 0, "mcu_cmds": 0, "invalid": 0}
 
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"bridge-{args.device}-{os.getpid()}")
     client.will_set(f"{base}/status", "offline", qos=1, retain=True)
 
     def on_connect(c, userdata, flags, reason_code, properties):
         c.subscribe(rx_topic, qos=1)
+        c.subscribe(mcu_cmd_topic, qos=1)
 
     def on_message(c, userdata, msg):
-        if msg.topic != rx_topic or not msg.payload:
+        if not msg.payload:
             return
+        if msg.topic == rx_topic:
+            payload = msg.payload
+            is_cmd = False
+        elif msg.topic == mcu_cmd_topic:
+            try:
+                cmd = json.loads(msg.payload.decode("utf-8"))
+                if not isinstance(cmd, dict):
+                    raise ValueError("mcu_cmd must be JSON object")
+                with sock_lock:
+                    seq = ctrl_seq[0]
+                    ctrl_seq[0] += 1
+                payload = protocol.pack_mcu_cmd_json(seq, cmd)
+                is_cmd = True
+            except Exception as e:
+                print(f"[bridge] invalid mcu_cmd: {e}", file=sys.stderr, flush=True)
+                return
+        else:
+            return
+
         with sock_lock:
             s = uart_sock[0]
             if s is None:
                 return
             try:
-                s.sendall(msg.payload)
-                stats["rx_frames"] += 1
+                s.sendall(payload)
+                if is_cmd:
+                    stats["mcu_cmds"] += 1
+                else:
+                    stats["rx_frames"] += 1
             except OSError as e:
                 print(f"[bridge] uart tx failed: {e}", file=sys.stderr, flush=True)
 
@@ -197,8 +238,9 @@ def main() -> int:
             time.sleep(0.5)
     client.loop_start()
     client.publish(f"{base}/status", "online", qos=1, retain=True)
-    # 清除上一轮残留的 retained stream_ready，避免推流器在重启前抢发帧
-    client.publish(f"{base}/stream_ready", b"", qos=1, retain=True)
+    # 清除上一轮残留的 retained 流式与校准状态，避免推流器与看板读取陈旧状态
+    for clr in ("stream_ready", "ctrl_ack", "cal_done"):
+        client.publish(f"{base}/{clr}", b"", qos=1, retain=True)
     print(f"[bridge] connected to mqtt {args.mqtt_host}:{args.mqtt_port}, topic prefix {base}", flush=True)
 
     log = open(args.log, "a", encoding="utf-8") if args.log else None
@@ -232,7 +274,7 @@ def main() -> int:
                 f"{base}/{kind}",
                 json.dumps(msg, separators=(",", ":")),
                 qos=1 if kind != "inference" else 0,
-                retain=kind in ("boot", "summary", "stream_ready"),
+                retain=kind in ("boot", "summary", "stream_ready", "ctrl_ack", "cal_done"),
             )
             if kind == "summary":
                 info.wait_for_publish(timeout=5)
@@ -242,6 +284,9 @@ def main() -> int:
             elif kind == "stream_ready":
                 info.wait_for_publish(timeout=5)
                 print(f"[bridge] MCU entered UART RX stream mode: {text}", flush=True)
+            elif kind in ("ctrl_ack", "cal_done"):
+                info.wait_for_publish(timeout=5)
+                print(f"[bridge] {kind}: {text}", flush=True)
         else:
             print("[bridge] uart closed", flush=True)
     except KeyboardInterrupt:
