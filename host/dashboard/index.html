@@ -450,13 +450,15 @@
       if (!msg) return;
       if (typeof msg.threshold === "number") state.threshold = msg.threshold;
       if (typeof msg.cpu_hz === "number") state.cpuHz = msg.cpu_hz;
-      if (typeof msg.thr_mode === "number") mcuThr.mode = msg.thr_mode;
+      if (typeof msg.thr_mode === "number" && state.count === 0 && mcuThr.cal === 0) mcuThr.mode = msg.thr_mode;
       if (typeof msg.snr_lut_n === "number") mcuThr.snr_lut_n = msg.snr_lut_n;
       renderThrState();
       if (state.streamCount === 0) {
         document.getElementById("kpi-fw").textContent = `FW: ${msg.fw || "?"} · 自测=${msg.n ?? "?"}`;
       }
-      document.getElementById("kpi-thr").textContent = `阈值: ${state.threshold.toFixed(4)} · LUT=${mcuThr.snr_lut_n}档`;
+      if (state.count === 0) {
+        document.getElementById("kpi-thr").textContent = `阈值: ${state.threshold.toFixed(4)} · LUT=${mcuThr.snr_lut_n}档`;
+      }
       if (msg.arena_used != null) {
         document.getElementById("kpi-arena").textContent = `${msg.arena_used} B`;
         document.getElementById("kpi-clk").textContent = `配额 ${msg.arena_size} B · 时钟 ${msg.clk || "?"}`;

@@ -4,7 +4,7 @@
 
 项目在 Renode 仿真的 STM32F407VG（Cortex-M4F）上运行 TFLite Micro + CMSIS-NN INT8 全量化自编码器，对 CWRU 轴承振动数据做无监督异常检测。固件支持 **300 窗多场景自测**、**UART RX 二进制帧实时流式推理** 与 **片上自适应阈值（无监督 SNR 分档查找表 LUT + 按设备在线基线校准）**：虚拟 MCU 通过 USART2 双向与宿主机桥接通讯，结果经 Mosquitto MQTT 推送到实时 Web 看板，并支持在看板上实时切换工况、注入故障、模拟异构基线偏移、调节环境底噪 SNR，以及下发 `'VC'` 控制帧在线切换阈值策略或触发设备基线校准。GitHub Actions 无头运行整条虚拟 HIL 与双向 MQTT 链路，自动校验 Flash/RAM/Arena 占用、Golden 逐位一致性、跨负载与加噪分场景 F1/ROC-AUC、CRC-16 流式推理、片上 SNR LUT 与按设备在线校准闭环及周期回归。
 
-![VirtEdge-CI 实时看板（正常 3 hp → 故障注入 → 恢复正常，虚拟 STM32F407 经 UART RX 实时推理）](docs/dashboard_live.png)
+![VirtEdge-CI 实时看板（虚拟 STM32F407 经 UART RX 实时推理：-6 dB 片上 SNR LUT 动态抬升阈值零误报 → 2.0× 异构基线在线校准 N=20 → 联合自适应故障检测）](docs/dashboard_live.png)
 
 ## 架构
 
@@ -172,7 +172,9 @@ python3 training/benchmark.py \
   --cwru ~/data/cwru --uored ~/data/uored --xjtu ~/data/xjtu --ims ~/data/ims \
   --stage all --out training/artifacts/benchmark_results.json
 python3 tools/plot_benchmarks.py \
-  --input training/artifacts/benchmark_results.json --out-dir docs/figures
+  --input training/artifacts/benchmark_results.json \
+  --metrics training/artifacts/metrics.json \
+  --out-dir docs/figures
 
 # 在独立临时目录验证 UORED / XJTU 跨轴承 STM32F407VG 虚拟 HIL（不改动仓库固件）
 python3 tools/verify_cross_dataset_hil.py \

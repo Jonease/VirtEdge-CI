@@ -111,9 +111,18 @@ def plot_fig1_multi_dataset(res: dict, out_dir: pathlib.Path) -> None:
     plt.close(fig)
 
 
-def plot_fig2_snr_curves(res: dict, out_dir: pathlib.Path) -> None:
-    fig, axes = plt.subplots(1, 3, figsize=(15.2, 4.8))
+def plot_fig2_snr_curves(
+    res: dict, out_dir: pathlib.Path, metrics: dict | None = None
+) -> None:
+    fig, axes = plt.subplots(1, 3, figsize=(15.4, 5.0))
     focus_models = ("Time-4D", "PCA-6", "Mahalanobis-36", "IForest-100", "OC-SVM(RBF)", "AE-FP32", "AE-INT8")
+
+    lut_sweep = (metrics or {}).get("cross_load_3hp_snr_sweep", {})
+    has_lut = bool(lut_sweep) and all(
+        "int8_snr_lut" in lut_sweep.get(s, {})
+        for s in ("clean", "15dB", "10dB", "5dB", "0dB", "-3dB", "-6dB", "-9dB")
+    )
+    lut_color = "#0e7490"
 
     # Panel 1: CWRU 3hp F1 vs SNR
     cw_snrs = ["clean", "15dB", "10dB", "5dB", "0dB", "-3dB", "-6dB", "-9dB"]
@@ -121,10 +130,27 @@ def plot_fig2_snr_curves(res: dict, out_dir: pathlib.Path) -> None:
     for m in focus_models:
         ys = [res["cwru"]["snr_sweep"][s][m]["f1"] for s in cw_snrs]
         ls = "-" if "AE" in m else "--"
-        lw = 2.5 if m == "AE-INT8" else (1.9 if m == "AE-FP32" else 1.4)
+        lw = 2.4 if m == "AE-INT8" else (1.8 if m == "AE-FP32" else 1.35)
         mk = "o" if m == "AE-INT8" else ("s" if m == "AE-FP32" else "^")
-        axes[0].plot(x_cw, ys, marker=mk, linestyle=ls, linewidth=lw, color=PALETTE[m], label=m, markersize=5)
-    axes[0].axvspan(5.5, 7.3, color="#ffebe9", alpha=0.65, label="INT8 input saturation")
+        lbl = "AE-INT8 (static)" if (m == "AE-INT8" and has_lut) else m
+        axes[0].plot(x_cw, ys, marker=mk, linestyle=ls, linewidth=lw, color=PALETTE[m], label=lbl, markersize=5)
+    if has_lut:
+        ys_lut_f1 = [lut_sweep[s]["int8_snr_lut"]["f1"] for s in cw_snrs]
+        axes[0].plot(
+            x_cw, ys_lut_f1, marker="D", linestyle="-", linewidth=2.6, color=lut_color,
+            markeredgecolor="#ffffff", markeredgewidth=0.7, markersize=5.8, zorder=6,
+            label="AE-INT8 + SNR LUT",
+        )
+        axes[0].axvspan(5.5, 6.5, color="#e0f2fe", alpha=0.60, label="SNR LUT ext. (-6 dB)")
+        axes[0].axvspan(6.5, 7.3, color="#ffebe9", alpha=0.72, label="INT8 sat. (≤ -9 dB)")
+        axes[0].text(
+            0.04, 0.10,
+            "On-chip SNR LUT @ -6 dB:\nF1: 0.900 → 0.998\n(same INT8 weights)",
+            transform=axes[0].transAxes, fontsize=8.4, fontweight="bold", color="#0c4a6e",
+            bbox={"boxstyle": "round,pad=0.35", "fc": "#f0f9ff", "ec": lut_color, "alpha": 0.95},
+        )
+    else:
+        axes[0].axvspan(5.5, 7.3, color="#ffebe9", alpha=0.65, label="INT8 input saturation")
     axes[0].set_title("CWRU 3 hp Cross-Load: F1 vs SNR")
     axes[0].set_xticks(x_cw)
     axes[0].set_xticklabels(cw_snrs, rotation=25)
@@ -135,10 +161,25 @@ def plot_fig2_snr_curves(res: dict, out_dir: pathlib.Path) -> None:
     for m in focus_models:
         ys = [res["cwru"]["snr_sweep"][s][m]["fpr"] * 100.0 for s in cw_snrs]
         ls = "-" if "AE" in m else "--"
-        lw = 2.5 if m == "AE-INT8" else (1.9 if m == "AE-FP32" else 1.4)
+        lw = 2.4 if m == "AE-INT8" else (1.8 if m == "AE-FP32" else 1.35)
         mk = "o" if m == "AE-INT8" else ("s" if m == "AE-FP32" else "^")
         axes[1].plot(x_cw, ys, marker=mk, linestyle=ls, linewidth=lw, color=PALETTE[m], markersize=5)
-    axes[1].axvspan(5.5, 7.3, color="#ffebe9", alpha=0.65)
+    if has_lut:
+        ys_lut_fpr = [lut_sweep[s]["int8_snr_lut"]["fpr"] * 100.0 for s in cw_snrs]
+        axes[1].plot(
+            x_cw, ys_lut_fpr, marker="D", linestyle="-", linewidth=2.6, color=lut_color,
+            markeredgecolor="#ffffff", markeredgewidth=0.7, markersize=5.8, zorder=6,
+        )
+        axes[1].axvspan(5.5, 6.5, color="#e0f2fe", alpha=0.60)
+        axes[1].axvspan(6.5, 7.3, color="#ffebe9", alpha=0.72)
+        axes[1].text(
+            0.04, 0.56,
+            "On-chip SNR LUT @ -6 dB:\nFPR: 100.0% → 0.85%\n(0 extra FFT, 6-bin LUT)",
+            transform=axes[1].transAxes, fontsize=8.4, fontweight="bold", color="#0c4a6e",
+            bbox={"boxstyle": "round,pad=0.35", "fc": "#f0f9ff", "ec": lut_color, "alpha": 0.95},
+        )
+    else:
+        axes[1].axvspan(5.5, 7.3, color="#ffebe9", alpha=0.65)
     axes[1].set_title("CWRU 3 hp Cross-Load: FPR (%) vs SNR")
     axes[1].set_xticks(x_cw)
     axes[1].set_xticklabels(cw_snrs, rotation=25)
@@ -151,7 +192,7 @@ def plot_fig2_snr_curves(res: dict, out_dir: pathlib.Path) -> None:
     for m in focus_models:
         ys = [res["xjtu"]["cross_bearing"]["models"][m]["snr_sweep_mean"][s]["auc_mean"] for s in xj_snrs]
         ls = "-" if "AE" in m else "--"
-        lw = 2.5 if m == "AE-INT8" else (1.9 if m == "AE-FP32" else 1.4)
+        lw = 2.4 if m == "AE-INT8" else (1.8 if m == "AE-FP32" else 1.35)
         mk = "o" if m == "AE-INT8" else ("s" if m == "AE-FP32" else "^")
         axes[2].plot(x_xj, ys, marker=mk, linestyle=ls, linewidth=lw, color=PALETTE[m], markersize=5)
     axes[2].set_title("XJTU-SY 5-Fold Cross-Bearing: AUC vs SNR")
@@ -161,8 +202,8 @@ def plot_fig2_snr_curves(res: dict, out_dir: pathlib.Path) -> None:
     axes[2].set_ylim(0.50, 1.03)
 
     handles, labels = axes[0].get_legend_handles_labels()
-    fig.legend(handles, labels, ncol=4, loc="upper center", bbox_to_anchor=(0.5, 1.01), fontsize=9)
-    fig.tight_layout(rect=[0, 0, 1, 0.87])
+    fig.legend(handles, labels, ncol=(5 if has_lut else 4), loc="upper center", bbox_to_anchor=(0.5, 1.01), fontsize=8.8)
+    fig.tight_layout(rect=[0, 0, 1, 0.86])
     fig.savefig(out_dir / "fig2_snr_robustness_and_quant.png", dpi=180)
     plt.close(fig)
 
@@ -392,13 +433,15 @@ def plot_fig5_mcu_pareto(res: dict, out_dir: pathlib.Path) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--input", type=pathlib.Path, default=pathlib.Path("training/artifacts/benchmark_results.json"))
+    ap.add_argument("--metrics", type=pathlib.Path, default=pathlib.Path("training/artifacts/metrics.json"))
     ap.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("docs/figures"))
     args = ap.parse_args()
 
     res = json.loads(args.input.read_text(encoding="utf-8"))
+    metrics = json.loads(args.metrics.read_text(encoding="utf-8")) if args.metrics and args.metrics.exists() else None
     args.out_dir.mkdir(parents=True, exist_ok=True)
     plot_fig1_multi_dataset(res, args.out_dir)
-    plot_fig2_snr_curves(res, args.out_dir)
+    plot_fig2_snr_curves(res, args.out_dir, metrics=metrics)
     plot_fig3_ablations(res, args.out_dir)
     plot_fig4_run_to_failure(res, args.out_dir)
     plot_fig5_mcu_pareto(res, args.out_dir)
