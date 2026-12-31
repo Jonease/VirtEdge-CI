@@ -159,6 +159,107 @@ def trigger_renode_start(spec: str, timeout: float) -> None:
             time.sleep(0.5)
 
 
+def run_uart_bridge_loop(
+    client,
+    device: str,
+    uart_host: str,
+    uart_port: int,
+    connect_timeout: float,
+    auto_reconnect: bool,
+    reconnect_delay: float,
+    exit_on_done: bool,
+    sock_lock: threading.Lock,
+    uart_sock: list[socket.socket | None],
+    stats: dict,
+    log=None,
+    renode_monitor: str | None = None,
+    max_sessions: int | None = None,
+) -> int:
+    """管理串口连接、JSON 校验转发与断线自动重连循环（便于单元测试真实 loopback TCP 断链恢复）。"""
+    base = f"virtedge/{device}"
+    rc = 0
+    attempt = 0
+    while max_sessions is None or attempt < max_sessions:
+        sock = None
+        try:
+            sock = connect_uart(uart_host, uart_port, connect_timeout)
+            with sock_lock:
+                uart_sock[0] = sock
+            client.publish(f"{base}/status", "online", qos=1, retain=True)
+            if attempt > 0:
+                stats["reconnects"] += 1
+                print(f"[bridge] uart reconnected (#{stats['reconnects']})", flush=True)
+            attempt += 1
+            if renode_monitor:
+                trigger_renode_start(renode_monitor, connect_timeout)
+
+            done_exit = False
+            for raw in lines(sock):
+                text = raw.decode("utf-8", errors="replace").strip("\r\n\x00 ")
+                if not text:
+                    continue
+                if log:
+                    log.write(text + "\n")
+                    log.flush()
+                try:
+                    msg = json.loads(text)
+                    kind = classify(msg) if isinstance(msg, dict) else None
+                except json.JSONDecodeError:
+                    kind = None
+                if kind is None:
+                    stats["invalid"] += 1
+                    print(f"[bridge] invalid line: {text[:120]}", file=sys.stderr, flush=True)
+                    continue
+                stats[kind] += 1
+                msg["device"] = device
+                msg["ts"] = time.time()
+                info = client.publish(
+                    f"{base}/{kind}",
+                    json.dumps(msg, separators=(",", ":")),
+                    qos=1 if kind != "inference" else 0,
+                    retain=kind in ("boot", "summary", "stream_ready", "ctrl_ack", "cal_done"),
+                )
+                if kind == "summary":
+                    info.wait_for_publish(timeout=5)
+                    print(f"[bridge] summary: {text}", flush=True)
+                    if exit_on_done:
+                        done_exit = True
+                        break
+                elif kind == "stream_ready":
+                    info.wait_for_publish(timeout=5)
+                    print(f"[bridge] MCU entered UART RX stream mode: {text}", flush=True)
+                elif kind in ("ctrl_ack", "cal_done"):
+                    info.wait_for_publish(timeout=5)
+                    print(f"[bridge] {kind}: {text}", flush=True)
+
+            if done_exit:
+                break
+            print("[bridge] uart closed", flush=True)
+        except OSError as e:
+            print(f"[bridge] uart error: {e}", file=sys.stderr, flush=True)
+            if not auto_reconnect:
+                rc = 2
+                break
+        finally:
+            with sock_lock:
+                uart_sock[0] = None
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+        if not auto_reconnect:
+            break
+        if max_sessions is not None and attempt >= max_sessions:
+            break
+        client.publish(f"{base}/stream_ready", b"", qos=1, retain=True)
+        client.publish(f"{base}/status", "offline", qos=1, retain=True)
+        print(f"[bridge] reconnecting uart in {reconnect_delay:.1f}s...", flush=True)
+        time.sleep(max(0.01, reconnect_delay))
+    return rc
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--uart-host", default="localhost")
@@ -248,84 +349,22 @@ def main() -> int:
 
     log = open(args.log, "a", encoding="utf-8") if args.log else None
     rc = 0
-    attempt = 0
     try:
-        while True:
-            sock = None
-            try:
-                sock = connect_uart(args.uart_host, args.uart_port, args.connect_timeout)
-                with sock_lock:
-                    uart_sock[0] = sock
-                client.publish(f"{base}/status", "online", qos=1, retain=True)
-                if attempt > 0:
-                    stats["reconnects"] += 1
-                    print(f"[bridge] uart reconnected (#{stats['reconnects']})", flush=True)
-                attempt += 1
-                if args.renode_monitor:
-                    trigger_renode_start(args.renode_monitor, args.connect_timeout)
-
-                done_exit = False
-                for raw in lines(sock):
-                    text = raw.decode("utf-8", errors="replace").strip("\r\n\x00 ")
-                    if not text:
-                        continue
-                    if log:
-                        log.write(text + "\n")
-                        log.flush()
-                    try:
-                        msg = json.loads(text)
-                        kind = classify(msg) if isinstance(msg, dict) else None
-                    except json.JSONDecodeError:
-                        kind = None
-                    if kind is None:
-                        stats["invalid"] += 1
-                        print(f"[bridge] invalid line: {text[:120]}", file=sys.stderr, flush=True)
-                        continue
-                    stats[kind] += 1
-                    msg["device"] = args.device
-                    msg["ts"] = time.time()
-                    info = client.publish(
-                        f"{base}/{kind}",
-                        json.dumps(msg, separators=(",", ":")),
-                        qos=1 if kind != "inference" else 0,
-                        retain=kind in ("boot", "summary", "stream_ready", "ctrl_ack", "cal_done"),
-                    )
-                    if kind == "summary":
-                        info.wait_for_publish(timeout=5)
-                        print(f"[bridge] summary: {text}", flush=True)
-                        if args.exit_on_done:
-                            done_exit = True
-                            break
-                    elif kind == "stream_ready":
-                        info.wait_for_publish(timeout=5)
-                        print(f"[bridge] MCU entered UART RX stream mode: {text}", flush=True)
-                    elif kind in ("ctrl_ack", "cal_done"):
-                        info.wait_for_publish(timeout=5)
-                        print(f"[bridge] {kind}: {text}", flush=True)
-
-                if done_exit:
-                    break
-                print("[bridge] uart closed", flush=True)
-            except OSError as e:
-                print(f"[bridge] uart error: {e}", file=sys.stderr, flush=True)
-                if not auto_reconnect:
-                    rc = 2
-                    break
-            finally:
-                with sock_lock:
-                    uart_sock[0] = None
-                if sock is not None:
-                    try:
-                        sock.close()
-                    except OSError:
-                        pass
-
-            if not auto_reconnect:
-                break
-            client.publish(f"{base}/stream_ready", b"", qos=1, retain=True)
-            client.publish(f"{base}/status", "offline", qos=1, retain=True)
-            print(f"[bridge] reconnecting uart in {args.reconnect_delay:.1f}s...", flush=True)
-            time.sleep(max(0.1, args.reconnect_delay))
+        rc = run_uart_bridge_loop(
+            client=client,
+            device=args.device,
+            uart_host=args.uart_host,
+            uart_port=args.uart_port,
+            connect_timeout=args.connect_timeout,
+            auto_reconnect=auto_reconnect,
+            reconnect_delay=args.reconnect_delay,
+            exit_on_done=args.exit_on_done,
+            sock_lock=sock_lock,
+            uart_sock=uart_sock,
+            stats=stats,
+            log=log,
+            renode_monitor=args.renode_monitor,
+        )
     except KeyboardInterrupt:
         pass
     finally:

@@ -46,6 +46,8 @@ OP_CAL_RESET = 3
 OP_GET_STATE = 4
 OP_SET_DEBOUNCE = 5
 OP_SET_CAL = 6
+OP_FLASH_SAVE = 7
+OP_FLASH_ERASE = 8
 
 THR_MODE_STATIC = 0
 THR_MODE_SNR_LUT = 1
@@ -63,6 +65,8 @@ OP_NAMES = {
     OP_GET_STATE: "get_state",
     OP_SET_DEBOUNCE: "set_debounce",
     OP_SET_CAL: "set_cal",
+    OP_FLASH_SAVE: "flash_save",
+    OP_FLASH_ERASE: "flash_erase",
 }
 NAME_TO_OP = {v: k for k, v in OP_NAMES.items()}
 
@@ -225,7 +229,7 @@ def pack_mcu_cmd_json(seq: int, cmd: dict) -> bytes:
         iqr = float(cmd.get("iqr", 0.0))
         return pack_ctrl_frame(cmd_seq, op, flags=flags, param_f0=alpha, param_f1=s0, param_f2=iqr)
 
-    if op in (OP_CAL_RESET, OP_GET_STATE):
+    if op in (OP_CAL_RESET, OP_GET_STATE, OP_FLASH_SAVE, OP_FLASH_ERASE):
         return pack_ctrl_frame(cmd_seq, op)
 
     raise ValueError(f"unknown op code: {op}")

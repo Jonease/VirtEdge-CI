@@ -7,10 +7,13 @@ _Min_Stack_Size = 0x2000;  /* 8 KB 栈 */
 
 MEMORY
 {
-  FLASH (rx)  : ORIGIN = 0x08000000, LENGTH = 1024K
-  RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 128K
+  FLASH     (rx)  : ORIGIN = 0x08000000, LENGTH = 896K   /* Sectors 0..10: 代码、模型与自测向量 */
+  FLASH_CAL (rx)  : ORIGIN = 0x080E0000, LENGTH = 128K   /* Sector 11: 掉电持久化按设备校准槽 */
+  RAM       (rwx) : ORIGIN = 0x20000000, LENGTH = 128K
 }
 
+__flash_cal_start = ORIGIN(FLASH_CAL);
+__flash_cal_size  = LENGTH(FLASH_CAL);
 _estack = ORIGIN(RAM) + LENGTH(RAM);
 
 SECTIONS

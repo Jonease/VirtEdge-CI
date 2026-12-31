@@ -67,6 +67,9 @@ def main() -> int:
     wait_seq: list[int | None] = [None]
     wait_evt = threading.Event()
     wait_res: list[tuple[str, dict] | None] = [None]
+    burst_seqs: set[int] = set()
+    burst_res: dict[int, dict] = {}
+    burst_evt = threading.Event()
 
     ctrl_lock = threading.Lock()
     ctrl_seq: list[int | None] = [None]
@@ -108,7 +111,12 @@ def main() -> int:
             cal_done_evt.set()
             return
         with wait_lock:
-            if wait_seq[0] is not None and data.get("seq") == wait_seq[0]:
+            seq_val = data.get("seq")
+            if burst_seqs and kind == "inference" and seq_val in burst_seqs:
+                burst_res[int(seq_val)] = data
+                if len(burst_res) >= len(burst_seqs):
+                    burst_evt.set()
+            if wait_seq[0] is not None and seq_val == wait_seq[0]:
                 wait_res[0] = (kind, data)
                 wait_evt.set()
 
@@ -279,7 +287,7 @@ def main() -> int:
     ack_db_rst = send_mcu_cmd(20005, {"op": "set_debounce", "m": 1, "k": 1, "cal_mute": True})
     debounce_ok = debounce_ok and bool(ack_db_rst and ack_db_rst.get("ok") is True and ack_db_rst.get("db_k") == 1)
 
-    # 5c. SET_CAL 参数即时恢复验证：直接注入已保存 alpha，无需重新采集即消除 2.5x 误报
+    # 5c. SET_CAL 参数即时恢复 + Flash Sector 11 磨损均衡持久化验证
     saved_alpha = float(cal_info.get("alpha", 2.8))
     ack_setcal = send_mcu_cmd(20006, {
         "op": "set_cal", "alpha": saved_alpha, "s0": float(cal_info.get("s0", 3.5)),
@@ -296,7 +304,43 @@ def main() -> int:
         and bool(r_sc_n and r_sc_n.get("cal") == 2 and r_sc_n.get("anomaly") is False)
         and bool(r_sc_f and r_sc_f.get("cal") == 2 and r_sc_f.get("anomaly") is True)
     )
-    send_mcu_cmd(20007, {"op": "cal_reset"})
+    ack_fsave = send_mcu_cmd(20007, {"op": "flash_save"})
+    ack_rst2 = send_mcu_cmd(20008, {"op": "cal_reset"})
+    flash_persist_ok = bool(
+        cal_info.get("persist_saved") is True
+        and int(cal_info.get("persist_seq", 0)) >= 1
+        and ack_reset and ack_reset.get("persist_seq") == 0
+        and ack_setcal and int(ack_setcal.get("persist_seq", 0)) == 1
+        and ack_fsave and ack_fsave.get("ok") is True and int(ack_fsave.get("persist_seq", 0)) == 2
+        and ack_rst2 and ack_rst2.get("ok") is True and ack_rst2.get("persist_seq") == 0
+    )
+
+    # 5d. USART2 中断 4 KB 环形缓冲背靠背突发验证：单次连发 2 帧完整数据（4,116 B），检查 0 溢出且 0 LSB 偏差
+    b0_samples, b0_g = all_clean_norms[0]
+    b1_samples, b1_g = all_clean_faults[0]
+    burst_payload = (
+        protocol.pack_frame(13300, b0_samples, label=0, sc=1)
+        + protocol.pack_frame(13301, b1_samples, label=1, sc=1)
+    )
+    with wait_lock:
+        burst_seqs.clear()
+        burst_seqs.update({13300, 13301})
+        burst_res.clear()
+        burst_evt.clear()
+    client.publish(f"{base}/rx/frame", burst_payload, qos=1)
+    burst_got = burst_evt.wait(timeout=args.frame_timeout)
+    ack_final = send_mcu_cmd(20009, {"op": "get_state"})
+    rx_overruns = int((ack_final or {}).get("rx_ovr", -1))
+    burst_rx_ok = False
+    if burst_got and 13300 in burst_res and 13301 in burst_res:
+        d0 = max(abs(int(a) - int(b)) for a, b in zip(b0_g["q_out"], burst_res[13300]["q_out"]))
+        d1 = max(abs(int(a) - int(b)) for a, b in zip(b1_g["q_out"], burst_res[13301]["q_out"]))
+        burst_rx_ok = (
+            d0 <= 1 and d1 <= 1
+            and burst_res[13300].get("anomaly") is False
+            and burst_res[13301].get("anomaly") is True
+            and rx_overruns == 0
+        )
 
     client.loop_stop()
     client.disconnect()
@@ -312,6 +356,8 @@ def main() -> int:
         and timeout_recovered
         and debounce_ok
         and set_cal_ok
+        and flash_persist_ok
+        and burst_rx_ok
     )
     result = {
         "device": args.device,
@@ -332,6 +378,9 @@ def main() -> int:
         "asset_cal_alpha": cal_info.get("alpha"),
         "debounce_ok": debounce_ok,
         "set_cal_ok": set_cal_ok,
+        "flash_persist_ok": flash_persist_ok,
+        "burst_rx_ok": burst_rx_ok,
+        "rx_overruns": rx_overruns,
         "passed": ok,
     }
     if args.out:
