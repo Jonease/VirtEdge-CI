@@ -127,6 +127,7 @@ class MqttStore:
             return {
                 "mqtt_connected": self.connected,
                 "device": dev,
+                "known_devices": sorted(self.devices.keys()),
                 "status": d["status"],
                 "boot": d["boot"],
                 "summary": d["summary"],
@@ -139,11 +140,33 @@ class MqttStore:
                 "events": evts,
             }
 
+    def export_events(self, dev: str) -> list[dict]:
+        with self.lock:
+            d = self._dev(dev)
+            return list(d["events"])
+
     def send_cmd(self, dev: str, payload: dict) -> None:
         self.client.publish(f"virtedge/{dev}/cmd", json.dumps(payload, separators=(",", ":")), qos=1)
 
     def send_mcu_cmd(self, dev: str, payload: dict) -> None:
         self.client.publish(f"virtedge/{dev}/mcu_cmd", json.dumps(payload, separators=(",", ":")), qos=1)
+
+
+def format_events_csv(events: list[dict]) -> str:
+    cols = ["seq", "sc", "label", "score", "thr", "snr", "bin", "mode", "cal", "anomaly", "feat_cyc", "inf_cyc", "stream", "ts"]
+    lines = [",".join(cols)]
+    for ev in events:
+        row = []
+        for k in cols:
+            v = ev.get(k, "")
+            if isinstance(v, bool):
+                row.append("true" if v else "false")
+            elif v is None:
+                row.append("")
+            else:
+                row.append(str(v))
+        lines.append(",".join(row))
+    return "\n".join(lines) + "\n"
 
 
 class DashboardHandler(http.server.SimpleHTTPRequestHandler):
@@ -152,7 +175,7 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass  # 保持日志简洁
 
-    def _send_json(self, code: int, obj: dict) -> None:
+    def _send_json(self, code: int, obj: dict | list) -> None:
         body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -171,6 +194,28 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
             except ValueError:
                 since = 0
             self._send_json(200, self.store.snapshot(dev, since))
+            return
+        if parsed.path == "/api/export":
+            qs = urllib.parse.parse_qs(parsed.query)
+            dev = qs.get("device", ["virtedge-01"])[0]
+            fmt = qs.get("format", ["csv"])[0].lower()
+            safe_dev = "".join(c if (c.isalnum() or c in "-_") else "_" for c in dev) or "device"
+            events = self.store.export_events(dev)
+            if fmt == "json":
+                body = json.dumps(events, indent=2, ensure_ascii=False).encode("utf-8")
+                ctype = "application/json; charset=utf-8"
+                ext = "json"
+            else:
+                body = format_events_csv(events).encode("utf-8")
+                ctype = "text/csv; charset=utf-8"
+                ext = "csv"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Disposition", f'attachment; filename="virtedge-{safe_dev}.{ext}"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
         super().do_GET()
 

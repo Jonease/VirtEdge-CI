@@ -20,6 +20,7 @@ CI 中可用 --exit-on-done 在收到汇总行后退出，并用 --log 保存原
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import pathlib
@@ -27,6 +28,11 @@ import socket
 import sys
 import threading
 import time
+
+try:
+    import termios
+except ImportError:  # 非 POSIX 平台回退到可选 pyserial
+    termios = None
 
 import paho.mqtt.client as mqtt
 
@@ -70,6 +76,104 @@ def classify(msg: dict) -> str | None:
     return kind
 
 
+class SerialStream:
+    """与 socket 兼容的物理串口流封装（POSIX 原生 termios 8N1 原始模式，零额外依赖；非 POSIX 可回退 pyserial）。"""
+
+    def __init__(self, port: str, baud: int = 115200):
+        self.port = port
+        self.baud = baud
+        self._fd: int | None = None
+        self._ser = None
+
+        if termios is not None:
+            baud_const = getattr(termios, f"B{baud}", None)
+            if baud_const is None:
+                raise ValueError(f"unsupported baud rate: {baud}")
+            fd = os.open(port, os.O_RDWR | os.O_NOCTTY)
+            try:
+                attrs = termios.tcgetattr(fd)
+                # 原始 8N1 二进制模式：禁用回显、行缓冲、软件流控与 CR/LF 转换，确保 'VE'/'VC' 二进制帧逐字节透传
+                attrs[0] &= ~(
+                    termios.IGNBRK | termios.BRKINT | termios.PARMRK | termios.ISTRIP
+                    | termios.INLCR | termios.IGNCR | termios.ICRNL | termios.IXON
+                    | termios.IXOFF | termios.IXANY
+                )
+                attrs[1] &= ~termios.OPOST
+                attrs[2] &= ~(termios.CSIZE | termios.PARENB | termios.CSTOPB)
+                if hasattr(termios, "CRTSCTS"):
+                    attrs[2] &= ~termios.CRTSCTS
+                attrs[2] |= termios.CS8 | termios.CREAD | termios.CLOCAL
+                attrs[3] &= ~(termios.ECHO | termios.ECHONL | termios.ICANON | termios.ISIG | termios.IEXTEN)
+                attrs[4] = baud_const
+                attrs[5] = baud_const
+                attrs[6][termios.VMIN] = 1
+                attrs[6][termios.VTIME] = 0
+                termios.tcsetattr(fd, termios.TCSANOW, attrs)
+                self._fd = fd
+            except Exception:
+                os.close(fd)
+                raise
+        else:
+            try:
+                import serial  # type: ignore
+            except ImportError as exc:
+                raise RuntimeError("serial support on non-POSIX requires pyserial") from exc
+            self._ser = serial.Serial(port, baudrate=baud, timeout=None)
+
+    def recv(self, size: int = 4096) -> bytes:
+        if self._fd is not None:
+            try:
+                return os.read(self._fd, size)
+            except OSError as e:
+                if e.errno == errno.EIO:
+                    return b""
+                raise
+        if self._ser is not None:
+            data = self._ser.read(1)
+            if not data:
+                return b""
+            waiting = getattr(self._ser, "in_waiting", 0)
+            if waiting:
+                data += self._ser.read(min(waiting, max(1, size - 1)))
+            return data
+        return b""
+
+    def sendall(self, data: bytes | bytearray | memoryview) -> None:
+        view = memoryview(data)
+        if self._fd is not None:
+            sent = 0
+            while sent < len(view):
+                n = os.write(self._fd, view[sent:])
+                if n <= 0:
+                    raise OSError("short write to serial port")
+                sent += n
+            return
+        if self._ser is not None:
+            self._ser.write(view)
+            self._ser.flush()
+
+    def close(self) -> None:
+        if self._fd is not None:
+            fd, self._fd = self._fd, None
+            os.close(fd)
+        if self._ser is not None:
+            ser, self._ser = self._ser, None
+            ser.close()
+
+
+def connect_serial(port: str, baud: int, timeout: float) -> SerialStream:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            s = SerialStream(port, baud)
+            print(f"[bridge] connected to serial {port} @ {baud} bps", flush=True)
+            return s
+        except OSError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.5)
+
+
 def connect_uart(host: str, port: int, timeout: float) -> socket.socket:
     deadline = time.monotonic() + timeout
     while True:
@@ -84,7 +188,7 @@ def connect_uart(host: str, port: int, timeout: float) -> socket.socket:
             time.sleep(0.5)
 
 
-def lines(sock: socket.socket):
+def lines(sock):
     buf = b""
     while True:
         chunk = sock.recv(4096)
@@ -169,20 +273,25 @@ def run_uart_bridge_loop(
     reconnect_delay: float,
     exit_on_done: bool,
     sock_lock: threading.Lock,
-    uart_sock: list[socket.socket | None],
+    uart_sock: list,
     stats: dict,
     log=None,
     renode_monitor: str | None = None,
     max_sessions: int | None = None,
+    serial_port: str | None = None,
+    baud: int = 115200,
 ) -> int:
-    """管理串口连接、JSON 校验转发与断线自动重连循环（便于单元测试真实 loopback TCP 断链恢复）。"""
+    """管理 TCP/物理串口连接、JSON 校验转发与断线自动重连循环（便于单元测试 loopback TCP / pty 断链恢复）。"""
     base = f"virtedge/{device}"
     rc = 0
     attempt = 0
     while max_sessions is None or attempt < max_sessions:
         sock = None
         try:
-            sock = connect_uart(uart_host, uart_port, connect_timeout)
+            if serial_port:
+                sock = connect_serial(serial_port, baud, connect_timeout)
+            else:
+                sock = connect_uart(uart_host, uart_port, connect_timeout)
             with sock_lock:
                 uart_sock[0] = sock
             client.publish(f"{base}/status", "online", qos=1, retain=True)
@@ -190,7 +299,7 @@ def run_uart_bridge_loop(
                 stats["reconnects"] += 1
                 print(f"[bridge] uart reconnected (#{stats['reconnects']})", flush=True)
             attempt += 1
-            if renode_monitor:
+            if renode_monitor and not serial_port:
                 trigger_renode_start(renode_monitor, connect_timeout)
 
             done_exit = False
@@ -264,6 +373,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--uart-host", default="localhost")
     ap.add_argument("--uart-port", type=int, default=3456)
+    ap.add_argument("--serial", help="可选：物理串口设备路径（如 /dev/ttyACM0 或 /dev/ttyUSB0）；设置后优先于 --uart-host/--uart-port")
+    ap.add_argument("--baud", type=int, default=115200, help="物理串口波特率（默认 115200）")
     ap.add_argument("--mqtt-host", default="localhost")
     ap.add_argument("--mqtt-port", type=int, default=1883)
     ap.add_argument("--device", default="virtedge-01")
@@ -281,7 +392,7 @@ def main() -> int:
     rx_topic = f"{base}/rx/frame"
     mcu_cmd_topic = f"{base}/mcu_cmd"
     sock_lock = threading.Lock()
-    uart_sock: list[socket.socket | None] = [None]
+    uart_sock: list = [None]
     ctrl_seq = [1]
     stats = {"boot": 0, "inference": 0, "summary": 0, "stream_ready": 0,
              "stream_error": 0, "ctrl_ack": 0, "cal_done": 0,
@@ -364,6 +475,8 @@ def main() -> int:
             stats=stats,
             log=log,
             renode_monitor=args.renode_monitor,
+            serial_port=args.serial,
+            baud=args.baud,
         )
     except KeyboardInterrupt:
         pass
