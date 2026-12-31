@@ -186,6 +186,11 @@ class ThresholdDecision:
     base_thr: float
     threshold: float
     anomaly: bool
+    raw_anomaly: bool = False
+    alarm_hits: int = 0
+
+
+DEBOUNCE_MAX_K = 16
 
 
 class AdaptiveThresholdController:
@@ -209,6 +214,11 @@ class AdaptiveThresholdController:
         self._cal_ref_sum = 0.0
         self._cal_snr_sum = 0.0
         self._buf: list[float] = []
+        self.debounce_m = 1
+        self.debounce_k = 1
+        self.debounce_fill = 0
+        self.cal_mute = True
+        self.debounce_mask = 0
 
     def set_mode(self, mode: int) -> None:
         if not (THR_MODE_STATIC <= mode <= THR_MODE_ASSET_SNR):
@@ -251,6 +261,8 @@ class AdaptiveThresholdController:
         self._cal_ref_sum = 0.0
         self._cal_snr_sum = 0.0
         self._buf = []
+        self.debounce_mask = 0
+        self.debounce_fill = 0
 
     def cal_reset(self) -> None:
         self.cal_status = CAL_OFF
@@ -264,10 +276,56 @@ class AdaptiveThresholdController:
         self.cal_ref_thr = float(self.cfg.static_thr)
         self.cal_tau_base = float(self.cfg.static_thr)
         self.cal_snr_db = 0.0
+        self.debounce_mask = 0
+        self.debounce_fill = 0
         if self.mode == THR_MODE_ASSET:
             self.mode = THR_MODE_STATIC
         elif self.mode == THR_MODE_ASSET_SNR:
             self.mode = THR_MODE_SNR_LUT
+
+    def set_debounce(self, m: int, k: int, cal_mute: bool = True) -> None:
+        if k == 0:
+            m, k = 1, 1
+        if k > DEBOUNCE_MAX_K or m < 1 or m > k:
+            raise ValueError(f"invalid debounce m={m}, k={k}")
+        self.debounce_m = int(m)
+        self.debounce_k = int(k)
+        self.debounce_mask = 0
+        self.debounce_fill = 0
+        self.cal_mute = bool(cal_mute)
+
+    def set_cal(
+        self,
+        asset_alpha: float,
+        cal_s0: float = 0.0,
+        cal_iqr: float = 0.0,
+        target_mode: int = CAL_TARGET_KEEP,
+    ) -> None:
+        if not math.isfinite(asset_alpha) or asset_alpha <= 0.0:
+            raise ValueError(f"invalid asset_alpha: {asset_alpha}")
+        if not math.isfinite(cal_s0) or not math.isfinite(cal_iqr) or cal_s0 < 0.0 or cal_iqr < 0.0:
+            raise ValueError(f"invalid cal_s0/cal_iqr: {cal_s0}, {cal_iqr}")
+        if target_mode == CAL_TARGET_ASSET:
+            self.mode = THR_MODE_ASSET
+        elif target_mode == CAL_TARGET_ASSET_SNR:
+            self.mode = THR_MODE_ASSET_SNR
+        else:
+            uses_lut = self.mode in (THR_MODE_SNR_LUT, THR_MODE_ASSET_SNR)
+            self.mode = THR_MODE_ASSET_SNR if uses_lut else THR_MODE_ASSET
+
+        self.asset_alpha = float(asset_alpha)
+        self.cal_ref_thr = float(self.cfg.static_thr)
+        self.cal_tau_base = self.asset_alpha * float(self.cfg.static_thr)
+        self.cal_s0 = float(cal_s0)
+        self.cal_iqr = float(cal_iqr)
+        self.cal_snr_db = 0.0
+        self.cal_count = 0
+        self._cal_ref_sum = 0.0
+        self._cal_snr_sum = 0.0
+        self._buf = []
+        self.cal_status = CAL_READY
+        self.debounce_mask = 0
+        self.debounce_fill = 0
 
     def _finish_calibration(self) -> None:
         arr = sorted(self._buf)
@@ -285,6 +343,8 @@ class AdaptiveThresholdController:
         self.cal_iqr = iqr_r * self.cal_ref_thr
         self.cal_tau_base = self.asset_alpha * self.cal_ref_thr
         self.cal_status = CAL_READY
+        self.debounce_mask = 0
+        self.debounce_fill = 0
 
     def evaluate(self, features: Sequence[float], score: float) -> ThresholdDecision:
         snr_db = estimate_snr_db(features, self.cfg.ref_noise_band_log10)
@@ -311,6 +371,21 @@ class AdaptiveThresholdController:
             elif self.mode == THR_MODE_ASSET_SNR:
                 eff_thr = self.asset_alpha * lut_thr
 
+        raw = float(score) > eff_thr
+        anomaly = raw
+        hits = 1 if raw else 0
+
+        if self.cal_mute and self.cal_status == CAL_COLLECTING:
+            anomaly = False
+            hits = 0
+        elif self.debounce_k > 1:
+            win_mask = 0xFFFF if self.debounce_k >= DEBOUNCE_MAX_K else ((1 << self.debounce_k) - 1)
+            self.debounce_mask = ((self.debounce_mask << 1) | (1 if raw else 0)) & win_mask
+            if self.debounce_fill < self.debounce_k:
+                self.debounce_fill += 1
+            hits = self.debounce_mask.bit_count()
+            anomaly = hits >= self.debounce_m
+
         return ThresholdDecision(
             snr_db=snr_db,
             snr_bin=snr_bin,
@@ -319,5 +394,7 @@ class AdaptiveThresholdController:
             cal_just_done=just_done,
             base_thr=base_thr,
             threshold=eff_thr,
-            anomaly=float(score) > eff_thr,
+            anomaly=anomaly,
+            raw_anomaly=raw,
+            alarm_hits=hits,
         )

@@ -6,6 +6,11 @@ services:
       - "9001:9001"
     volumes:
       - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_pub -h 127.0.0.1 -p 1883 -t virtedge/_health -m ok || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   renode:
     image: antmicro/renode:1.15.3
@@ -23,44 +28,81 @@ services:
       - "include @/work/renode/virtedge.resc"
 
   bridge:
-    image: python:3.12-slim
+    build: .
+    image: virtedge-host:latest
     depends_on:
-      - mosquitto
-      - renode
+      mosquitto:
+        condition: service_healthy
+      renode:
+        condition: service_started
     volumes:
       - ./:/app:ro
     working_dir: /app
-    command: >
-      sh -c "pip install -q --no-cache-dir -r requirements.txt &&
-             python bridge.py --uart-host renode --uart-port 3456
-                              --mqtt-host mosquitto --mqtt-port 1883
-                              --renode-monitor renode:1234"
+    command:
+      - python
+      - bridge.py
+      - --uart-host
+      - renode
+      - --uart-port
+      - "3456"
+      - --mqtt-host
+      - mosquitto
+      - --mqtt-port
+      - "1883"
+      - --renode-monitor
+      - renode:1234
 
   streamer:
-    image: python:3.12-slim
+    build: .
+    image: virtedge-host:latest
     depends_on:
-      - mosquitto
-      - bridge
+      mosquitto:
+        condition: service_healthy
+      bridge:
+        condition: service_started
     volumes:
       - ./:/app/host:ro
       - ../firmware/model/test_vectors.c:/app/firmware/model/test_vectors.c:ro
       - ../training/artifacts/golden.json:/app/training/artifacts/golden.json:ro
     working_dir: /app/host
-    command: >
-      sh -c "pip install -q --no-cache-dir -r requirements.txt &&
-             python streamer.py --mqtt-host mosquitto --mqtt-port 1883
-                                --device virtedge-01 --mode auto --interval-ms 200"
+    command:
+      - python
+      - streamer.py
+      - --mqtt-host
+      - mosquitto
+      - --mqtt-port
+      - "1883"
+      - --device
+      - virtedge-01
+      - --mode
+      - auto
+      - --interval-ms
+      - "200"
 
   dashboard:
-    image: python:3.12-slim
+    build: .
+    image: virtedge-host:latest
     depends_on:
-      - mosquitto
+      mosquitto:
+        condition: service_healthy
     ports:
       - "8080:8080"
     volumes:
       - ./:/app:ro
     working_dir: /app
-    command: >
-      sh -c "pip install -q --no-cache-dir -r requirements.txt &&
-             python dashboard_server.py --bind 0.0.0.0 --port 8080
-                                        --mqtt-host mosquitto --mqtt-port 1883"
+    command:
+      - python
+      - dashboard_server.py
+      - --bind
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --mqtt-host
+      - mosquitto
+      - --mqtt-port
+      - "1883"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/state', timeout=2)\""]
+      interval: 10s
+      timeout: 3s
+      retries: 5

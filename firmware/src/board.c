@@ -40,6 +40,25 @@ void uart_read_exact(uint8_t *buf, int len) {
   }
 }
 
+int uart_read_byte_timeout(uint32_t timeout_cycles) {
+  const uint32_t start = cycles_now();
+  while (!(USART2->SR & USART_SR_RXNE)) {
+    if ((uint32_t)(cycles_now() - start) >= timeout_cycles) {
+      return -1;
+    }
+  }
+  return (int)(USART2->DR & 0xFFu);
+}
+
+int uart_read_exact_timeout(uint8_t *buf, int len, uint32_t byte_timeout_cycles) {
+  for (int i = 0; i < len; ++i) {
+    const int b = uart_read_byte_timeout(byte_timeout_cycles);
+    if (b < 0) return i;
+    buf[i] = (uint8_t)b;
+  }
+  return len;
+}
+
 /* ------------------------------------------------------------------ 周期计数 */
 static volatile uint32_t s_systick_wraps;
 static int s_use_dwt;

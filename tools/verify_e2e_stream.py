@@ -220,9 +220,12 @@ def main() -> int:
         ack_cal and ack_cal.get("ok") is True and ack_cal.get("mode") == protocol.THR_MODE_ASSET_SNR
         and ack_cal.get("cal") == 1 and ack_cal.get("cal_target") == 8
     )
+    cal_collecting_fp = 0
     for idx in range(8):
         seq = 12100 + idx
-        send_and_wait(seq, protocol.pack_frame(seq, shifted_norms[4 + idx], label=0, sc=1))
+        _, resp_cal = send_and_wait(seq, protocol.pack_frame(seq, shifted_norms[4 + idx], label=0, sc=1))
+        if idx < 7 and resp_cal and resp_cal.get("anomaly") is True:
+            cal_collecting_fp += 1
     got_cal_done = cal_done_evt.wait(timeout=args.frame_timeout)
     cal_info = cal_done_msg[0] or {}
 
@@ -250,12 +253,50 @@ def main() -> int:
 
     asset_cal_ok = (
         static_fp >= 2
+        and cal_collecting_fp == 0
         and got_cal_done
         and cal_info.get("cal_n") == 8
         and float(cal_info.get("alpha", 0.0)) > 1.2
         and post_cal_fp == 0
         and post_cal_tp == 4
     )
+
+    # 5a. 截断帧 UART 超时自愈验证：仅发送 40 字节不完整 'VE' 帧，确认返回 timeout 且后续正常帧不卡死
+    trunc_frame = protocol.pack_frame(13000, all_clean_norms[0][0], label=0, sc=1)[:40]
+    kind_to, msg_to = send_and_wait(0, trunc_frame)
+    timeout_recovered = (kind_to == "stream_error" and (msg_to or {}).get("error") == "timeout")
+    kind_after_to, resp_after_to = send_and_wait(
+        13001, protocol.pack_frame(13001, all_clean_norms[0][0], label=0, sc=1)
+    )
+    timeout_recovered = timeout_recovered and (kind_after_to == "inference" and bool(resp_after_to))
+
+    # 5b. 片上 2-of-3 告警防抖验证：单帧故障被吸收，第 2 帧故障触发告警，再复位回 1/1
+    ack_db = send_mcu_cmd(20004, {"op": "set_debounce", "m": 2, "k": 3, "cal_mute": True})
+    debounce_ok = bool(ack_db and ack_db.get("ok") is True and ack_db.get("db_m") == 2 and ack_db.get("db_k") == 3)
+    _, r_f1 = send_and_wait(13100, protocol.pack_frame(13100, all_clean_faults[0][0], label=1, sc=1))
+    _, r_f2 = send_and_wait(13101, protocol.pack_frame(13101, all_clean_faults[1][0], label=1, sc=1))
+    debounce_ok = debounce_ok and bool(r_f1 and r_f1.get("anomaly") is False) and bool(r_f2 and r_f2.get("anomaly") is True)
+    ack_db_rst = send_mcu_cmd(20005, {"op": "set_debounce", "m": 1, "k": 1, "cal_mute": True})
+    debounce_ok = debounce_ok and bool(ack_db_rst and ack_db_rst.get("ok") is True and ack_db_rst.get("db_k") == 1)
+
+    # 5c. SET_CAL 参数即时恢复验证：直接注入已保存 alpha，无需重新采集即消除 2.5x 误报
+    saved_alpha = float(cal_info.get("alpha", 2.8))
+    ack_setcal = send_mcu_cmd(20006, {
+        "op": "set_cal", "alpha": saved_alpha, "s0": float(cal_info.get("s0", 3.5)),
+        "iqr": float(cal_info.get("iqr", 0.5)), "target_mode": "asset_snr",
+    })
+    set_cal_ok = bool(
+        ack_setcal and ack_setcal.get("ok") is True
+        and ack_setcal.get("cal") == 2 and ack_setcal.get("mode") == protocol.THR_MODE_ASSET_SNR
+    )
+    _, r_sc_n = send_and_wait(13200, protocol.pack_frame(13200, shifted_norms[0], label=0, sc=1))
+    _, r_sc_f = send_and_wait(13201, protocol.pack_frame(13201, shifted_faults[0], label=1, sc=1))
+    set_cal_ok = (
+        set_cal_ok
+        and bool(r_sc_n and r_sc_n.get("cal") == 2 and r_sc_n.get("anomaly") is False)
+        and bool(r_sc_f and r_sc_f.get("cal") == 2 and r_sc_f.get("anomaly") is True)
+    )
+    send_mcu_cmd(20007, {"op": "cal_reset"})
 
     client.loop_stop()
     client.disconnect()
@@ -268,10 +309,14 @@ def main() -> int:
         and snr_lut_ok
         and ctrl_ack_ok
         and asset_cal_ok
+        and timeout_recovered
+        and debounce_ok
+        and set_cal_ok
     )
     result = {
         "device": args.device,
         "crc_error_rejected": crc_rejected,
+        "timeout_recovered": timeout_recovered,
         "stream_sent": len(selected),
         "stream_received": received,
         "decision_matched": matched,
@@ -285,6 +330,8 @@ def main() -> int:
         "asset_cal_post_fp": post_cal_fp,
         "asset_cal_post_tp": post_cal_tp,
         "asset_cal_alpha": cal_info.get("alpha"),
+        "debounce_ok": debounce_ok,
+        "set_cal_ok": set_cal_ok,
         "passed": ok,
     }
     if args.out:

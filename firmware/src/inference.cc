@@ -11,7 +11,7 @@
 static_assert(VE_N_FEATURES == FEAT_DIM, "model / feature dimension mismatch");
 
 namespace {
-constexpr size_t kArenaSize = 4 * 1024;
+constexpr size_t kArenaSize = 3 * 1024;
 alignas(16) uint8_t g_arena[kArenaSize];
 
 using OpResolver = tflite::MicroMutableOpResolver<1>;

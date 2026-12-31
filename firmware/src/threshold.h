@@ -22,6 +22,9 @@ extern "C" {
 #define VE_CAL_DEFAULT_MIN_REL_SPREAD 0.10f
 #define VE_CAL_DEFAULT_MIN_ABS_SPREAD 0.02f
 
+/* 片上 M-of-K 滑动窗口告警防抖上限（16 bit 移位寄存器，仅占 2 B RAM）。 */
+#define VE_DEBOUNCE_MAX_K 16u
+
 typedef enum {
   VE_THR_MODE_STATIC = 0,     /* 全局单一静态阈值 VE_THRESHOLD */
   VE_THR_MODE_SNR_LUT = 1,    /* 无监督 SNR 分档查找表阈值 */
@@ -71,6 +74,13 @@ typedef struct {
   float cal_ref_sum;
   float cal_snr_sum;
   float buf[VE_CAL_MAX_SAMPLES];
+
+  /* 片上 M-of-K 告警防抖与校准期告警抑制（零堆，共 6 B） */
+  uint8_t debounce_m;       /* 触发告警所需命中数 [1..debounce_k]，默认 1 */
+  uint8_t debounce_k;       /* 滑动窗口长度 [1..16]，默认 1（即时模式） */
+  uint8_t debounce_fill;    /* 当前已进入窗口的帧数 [0..debounce_k] */
+  uint8_t cal_mute;         /* 1=校准采集期抑制误报输出（默认 1），0=允许输出 */
+  uint16_t debounce_mask;   /* 最近 debounce_k 帧的原始越限位图（bit0 为最新帧） */
 } VeThresholdState;
 
 typedef struct {
@@ -81,7 +91,9 @@ typedef struct {
   bool cal_just_done;  /* 本帧是否刚刚完成设备基线校准 */
   float base_thr;      /* 校准前基准阈值（static 或 SNR LUT） */
   float threshold;     /* 最终生效判定阈值 */
-  bool anomaly;        /* score > threshold */
+  bool anomaly;        /* 经校准期抑制与 M-of-K 防抖后的最终告警输出 */
+  bool raw_anomaly;    /* 单帧瞬时 score > threshold 原始越限标记 */
+  uint8_t alarm_hits;  /* 当前 K 窗内的原始越限命中数 */
 } VeThresholdDecision;
 
 #ifndef VE_THRESHOLD_NO_MODEL_CONFIG
@@ -106,6 +118,13 @@ int ve_thr_cal_start(VeThresholdState *st, uint16_t target_samples, float k,
 
 /* 重置/清除已校准基线；若当前处于 ASSET / ASSET_SNR 模式，自动回退至 STATIC / SNR_LUT。 */
 void ve_thr_cal_reset(VeThresholdState *st);
+
+/* 配置片上 M-of-K 告警防抖与校准期告警抑制（k=0 复位为 1/1 即时模式）。成功返回 0，非法参数返回 -1。 */
+int ve_thr_set_debounce(VeThresholdState *st, uint8_t m, uint8_t k, bool cal_mute);
+
+/* 注入/恢复持久化保存的按设备校准参数（无需重新采集），立即进入 CAL_READY 状态。成功返回 0，非法返回 -1。 */
+int ve_thr_set_cal(VeThresholdState *st, float asset_alpha, float cal_s0, float cal_iqr,
+                   VeCalibTargetMode target_mode);
 
 /* 对单帧特征与重构分数执行无监督 SNR 估计、在线校准采集/收口与自适应异常判定。 */
 void ve_thr_evaluate(VeThresholdState *st, const float *features, float score,

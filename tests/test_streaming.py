@@ -127,6 +127,22 @@ def test_ctrl_frame_pack_unpack_and_mcu_cmd_json():
     f_rst = protocol.pack_mcu_cmd_json(9, {"op": "cal_reset"})
     assert protocol.unpack_ctrl_frame(f_rst)["op"] == protocol.OP_CAL_RESET
 
+    f_db = protocol.pack_mcu_cmd_json(11, {"op": "set_debounce", "m": 2, "k": 3, "cal_mute": True})
+    p_db = protocol.unpack_ctrl_frame(f_db)
+    assert p_db["op"] == protocol.OP_SET_DEBOUNCE
+    assert p_db["flags"] == 1
+    assert (p_db["param_u16"] & 0xFF) == 2 and ((p_db["param_u16"] >> 8) & 0xFF) == 3
+
+    f_set = protocol.pack_mcu_cmd_json(12, {"op": "set_cal", "alpha": 2.4, "s0": 3.1, "iqr": 0.45, "target_mode": "asset_snr"})
+    p_set = protocol.unpack_ctrl_frame(f_set)
+    assert p_set["op"] == protocol.OP_SET_CAL
+    assert p_set["flags"] == protocol.CAL_TARGET_ASSET_SNR
+    assert p_set["param_f0"] == pytest.approx(2.4)
+    assert p_set["param_f1"] == pytest.approx(3.1)
+    assert p_set["param_f2"] == pytest.approx(0.45)
+
+    assert streamer.SNR_TO_SC[-6] == 5
+
     with pytest.raises(ValueError, match="unsupported mcu_cmd op"):
         protocol.pack_mcu_cmd_json(10, {"op": "drop_table"})
 
@@ -142,4 +158,5 @@ def test_bridge_classifies_ctrl_ack_and_cal_done():
         "cal_done": True, "seq": 1008, "mode": 3, "cal_n": 8, "alpha": 2.45,
     }) == "cal_done"
     assert bridge.classify({"cal_done": True, "seq": 1008}) is None
+    assert bridge.classify({"stream": True, "seq": 0, "error": "timeout", "got": 40, "exp": 2058}) == "stream_error"
 
