@@ -70,3 +70,131 @@ def test_dashboard_uses_offline_vendored_assets():
     assert (dash / "vendor" / "mqtt.min.js").stat().st_size > 100_000
     assert (dash / "vendor" / "chart.umd.min.js").stat().st_size > 100_000
     assert '"3hp -6dB"' in html
+
+
+def test_bridge_auto_reconnect_over_loopback_tcp():
+    """真实 loopback TCP 断线重连测试：断开 -> 发布 offline -> 自动重连 -> 恢复 online 与双向收发。"""
+    import json
+    import socket
+    import threading
+    import protocol
+
+    class FakePublishInfo:
+        def wait_for_publish(self, timeout=None):
+            return None
+
+    class FakeMqttClient:
+        def __init__(self):
+            self.events: list[tuple[str, str | bytes, bool]] = []
+            self._lock = threading.Lock()
+
+        def publish(self, topic, payload, qos=0, retain=False):
+            with self._lock:
+                self.events.append((topic, payload, retain))
+            return FakePublishInfo()
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(4)
+    srv.settimeout(5.0)
+
+    downlink_received: list[bytes] = []
+    session2_ready = threading.Event()
+    session2_close = threading.Event()
+
+    boot1 = json.dumps({
+        "boot": True, "fw": "test", "n": 0, "threshold": 3.1, "clk": "systick", "cpu_hz": 168_000_000,
+    }) + "\r\n"
+    ready1 = json.dumps({"stream_ready": True, "frame_bytes": 2058, "ctrl_bytes": 24}) + "\r\n"
+    inf1 = json.dumps({
+        "seq": 1, "sc": 1, "label": 0, "score": 0.42, "anomaly": False,
+        "feat_cyc": 77306, "inf_cyc": 16538, "stream": True, "q_out": [0, 1],
+    }) + "\r\n"
+    inf2 = json.dumps({
+        "seq": 2, "sc": 1, "label": 1, "score": 9.8, "anomaly": True,
+        "feat_cyc": 77306, "inf_cyc": 16538, "stream": True, "q_out": [2, 3],
+    }) + "\r\n"
+
+    def server_worker():
+        try:
+            # 会话 1：发送 boot/stream_ready/inference 后主动断开 TCP，模拟串口掉线或 Renode 重启
+            c1, _ = srv.accept()
+            with c1:
+                c1.sendall((boot1 + ready1 + inf1).encode("utf-8"))
+            # 会话 2：等待 bridge 自动重连，发送第 2 帧并接收一条宿主机下行控制帧
+            c2, _ = srv.accept()
+            with c2:
+                c2.settimeout(3.0)
+                c2.sendall((boot1 + inf2).encode("utf-8"))
+                session2_ready.set()
+                try:
+                    rx = c2.recv(64)
+                    if rx:
+                        downlink_received.append(rx)
+                except OSError:
+                    pass
+                session2_close.wait(timeout=2.0)
+        finally:
+            srv.close()
+
+    t_srv = threading.Thread(target=server_worker, daemon=True)
+    t_srv.start()
+
+    client = FakeMqttClient()
+    sock_lock = threading.Lock()
+    uart_sock: list[socket.socket | None] = [None]
+    stats = {
+        "boot": 0, "inference": 0, "summary": 0, "stream_ready": 0,
+        "stream_error": 0, "ctrl_ack": 0, "cal_done": 0,
+        "rx_frames": 0, "mcu_cmds": 0, "invalid": 0, "reconnects": 0,
+    }
+
+    expected_cmd = protocol.pack_mcu_cmd_json(99, {"op": "get_state"})
+
+    def downlink_sender():
+        if session2_ready.wait(timeout=3.0):
+            import time
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with sock_lock:
+                    s = uart_sock[0]
+                    if s is not None:
+                        s.sendall(expected_cmd)
+                        break
+                time.sleep(0.005)
+            session2_close.set()
+
+    t_tx = threading.Thread(target=downlink_sender, daemon=True)
+    t_tx.start()
+
+    rc = bridge.run_uart_bridge_loop(
+        client=client,
+        device="test-dev",
+        uart_host="127.0.0.1",
+        uart_port=port,
+        connect_timeout=3.0,
+        auto_reconnect=True,
+        reconnect_delay=0.03,
+        exit_on_done=False,
+        sock_lock=sock_lock,
+        uart_sock=uart_sock,
+        stats=stats,
+        max_sessions=2,
+    )
+    t_tx.join(timeout=3.0)
+    t_srv.join(timeout=3.0)
+
+    assert rc == 0
+    assert stats["reconnects"] == 1
+    assert stats["boot"] == 2
+    assert stats["stream_ready"] == 1
+    assert stats["inference"] == 2
+    assert downlink_received == [expected_cmd]
+
+    statuses = [payload for topic, payload, _ in client.events if topic == "virtedge/test-dev/status"]
+    assert statuses == ["online", "offline", "online"]
+    cleared_ready = [payload for topic, payload, _ in client.events if topic == "virtedge/test-dev/stream_ready"]
+    assert cleared_ready[-1] == b""
+

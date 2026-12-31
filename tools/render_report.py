@@ -221,6 +221,12 @@ def render_report(
                 extra_parts.append(f"M-of-K 防抖={e2e_stream.get('debounce_ok')}")
             if "set_cal_ok" in e2e_stream:
                 extra_parts.append(f"SET_CAL 恢复={e2e_stream.get('set_cal_ok')}")
+            if "flash_persist_ok" in e2e_stream:
+                extra_parts.append(f"Flash 持久化={e2e_stream.get('flash_persist_ok')}")
+            if "burst_rx_ok" in e2e_stream:
+                extra_parts.append(
+                    f"中断突发={e2e_stream.get('burst_rx_ok')} (rx_ovr={e2e_stream.get('rx_overruns', 0)})"
+                )
             extra_s = ("，" + "，".join(extra_parts)) if extra_parts else ""
             lines.append(
                 f"- **UART RX 双向流式**（设备 `{e2e_stream.get('device')}`）："

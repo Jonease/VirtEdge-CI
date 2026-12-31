@@ -74,7 +74,7 @@ jobs:
         if: steps.cache-tp.outputs.cache-hit != 'true'
         run: bash firmware/scripts/fetch_deps.sh
 
-      - name: Build STM32F407 firmware (Dual-Mode + Stream-Only Production Gate)
+      - name: Build STM32F407 firmware (Dual-Mode + Stream-Only + HW 168 MHz PLL Gate)
         run: |
           cmake -S firmware -B firmware/build
           cmake --build firmware/build -j"$(nproc)"
@@ -83,6 +83,11 @@ jobs:
           python3 tools/check_resources.py \
             --elf firmware/build_stream/virtedge.elf \
             --out build/resources_stream.json
+          cmake -S firmware -B firmware/build_hw_pll -DVE_SKIP_SELFTEST=ON -DVE_HW_PLL_168MHZ=ON
+          cmake --build firmware/build_hw_pll -j"$(nproc)"
+          python3 tools/check_resources.py \
+            --elf firmware/build_hw_pll/virtedge.elf \
+            --out build/resources_hw_pll.json
 
       - name: Cache Renode portable
         id: cache-renode
@@ -104,6 +109,14 @@ jobs:
         run: |
           mkdir -p build
           ~/renode/renode-test -r build/robot renode/virtedge.robot
+
+      - name: Verify Flash Sector 11 reboot persistence & 168 MHz PLL boot in Renode
+        run: |
+          python3 tools/verify_flash_reboot.py \
+            --renode ~/renode/renode \
+            --stream-elf firmware/build_stream/virtedge.elf \
+            --hw-pll-elf firmware/build_hw_pll/virtedge.elf \
+            --out build/hw_readiness.json
 
       - name: Check Flash / RAM / Arena budgets
         run: |
@@ -216,4 +229,5 @@ jobs:
             build/pr_report.md
             build/e2e_mqtt.json
             build/e2e_stream.json
+            build/hw_readiness.json
             build/robot/

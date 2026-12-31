@@ -19,6 +19,7 @@
 #include "features.h"
 #include "inference.h"
 #include "model_config.h"
+#include "persist.h"
 #include "threshold.h"
 #ifndef VE_SKIP_SELFTEST
 #include "test_vectors.h"
@@ -51,6 +52,8 @@
 #define VE_OP_GET_STATE    4u
 #define VE_OP_SET_DEBOUNCE 5u
 #define VE_OP_SET_CAL      6u
+#define VE_OP_FLASH_SAVE   7u
+#define VE_OP_FLASH_ERASE  8u
 
 /* 流式帧字节间超时：25 ms @ 168 MHz（4.2M cyc，约为 115200 bps 单字节周期的 288 倍），
  * 既能吸收上位机/TCP 发送抖动，又能在断帧丢字节时快速超时重同步且兼容 Renode 仿真速度。 */
@@ -132,7 +135,7 @@ static float read_f32_le(const uint8_t *p) {
   return v;
 }
 
-static void emit_cal_done_json(uint32_t seq, const VeThresholdState *st) {
+static void emit_cal_done_json(uint32_t seq, const VeThresholdState *st, bool persist_saved) {
   char alpha_s[32], s0_s[32], iqr_s[32], tau_s[32], snr_s[24];
   fmt_f6(alpha_s, sizeof(alpha_s), st->asset_alpha);
   fmt_f6(s0_s, sizeof(s0_s), st->cal_s0);
@@ -141,9 +144,11 @@ static void emit_cal_done_json(uint32_t seq, const VeThresholdState *st) {
   fmt_f2(snr_s, sizeof(snr_s), st->cal_snr_db);
   emit(snprintf(s_line, sizeof(s_line),
                 "{\"cal_done\":true,\"seq\":%lu,\"mode\":%u,\"cal_n\":%u,"
-                "\"alpha\":%s,\"s0\":%s,\"iqr\":%s,\"tau_base\":%s,\"cal_snr\":%s}\r\n",
+                "\"alpha\":%s,\"s0\":%s,\"iqr\":%s,\"tau_base\":%s,\"cal_snr\":%s,"
+                "\"persist_saved\":%s,\"persist_seq\":%lu}\r\n",
                 (unsigned long)seq, (unsigned)st->mode, (unsigned)st->cal_count,
-                alpha_s, s0_s, iqr_s, tau_s, snr_s));
+                alpha_s, s0_s, iqr_s, tau_s, snr_s,
+                persist_saved ? "true" : "false", (unsigned long)ve_persist_last_seq()));
 }
 
 static void emit_ctrl_ack_json(uint32_t seq, uint8_t op, bool ok, const VeThresholdState *st) {
@@ -157,12 +162,14 @@ static void emit_ctrl_ack_json(uint32_t seq, uint8_t op, bool ok, const VeThresh
                 "{\"ctrl_ack\":true,\"seq\":%lu,\"op\":%u,\"ok\":%s,\"mode\":%u,"
                 "\"cal\":%u,\"cal_n\":%u,\"cal_target\":%u,\"alpha\":%s,"
                 "\"s0\":%s,\"iqr\":%s,\"tau_base\":%s,\"thr_static\":%s,\"snr_lut_n\":%u,"
-                "\"db_m\":%u,\"db_k\":%u,\"cal_mute\":%s}\r\n",
+                "\"db_m\":%u,\"db_k\":%u,\"cal_mute\":%s,"
+                "\"persist_seq\":%lu,\"rx_ovr\":%lu}\r\n",
                 (unsigned long)seq, (unsigned)op, ok ? "true" : "false",
                 (unsigned)st->mode, (unsigned)st->cal_status, (unsigned)st->cal_count,
                 (unsigned)st->cal_target, alpha_s, s0_s, iqr_s, tau_s, base_s,
                 (unsigned)st->cfg.lut_n, (unsigned)st->debounce_m, (unsigned)st->debounce_k,
-                st->cal_mute ? "true" : "false"));
+                st->cal_mute ? "true" : "false",
+                (unsigned long)ve_persist_last_seq(), (unsigned long)uart_rx_overruns()));
 }
 
 static void emit_inference_json(uint32_t seq, int sc, int label, const InferenceResult *res,
@@ -211,6 +218,7 @@ static void handle_ctrl_frame(const uint8_t *frame) {
                            (VeCalibTargetMode)flags) == 0);
   } else if (op == VE_OP_CAL_RESET) {
     ve_thr_cal_reset(&s_thr);
+    ok = (ve_persist_erase() == 0);
   } else if (op == VE_OP_GET_STATE) {
     ok = true;
   } else if (op == VE_OP_SET_DEBOUNCE) {
@@ -220,6 +228,13 @@ static void handle_ctrl_frame(const uint8_t *frame) {
     ok = (ve_thr_set_debounce(&s_thr, m, k, cal_mute) == 0);
   } else if (op == VE_OP_SET_CAL) {
     ok = (ve_thr_set_cal(&s_thr, param_f0, param_f1, param_f2, (VeCalibTargetMode)flags) == 0);
+    if (ok) {
+      ok = (ve_persist_save(&s_thr, nullptr) == 0);
+    }
+  } else if (op == VE_OP_FLASH_SAVE) {
+    ok = (ve_persist_save(&s_thr, nullptr) == 0);
+  } else if (op == VE_OP_FLASH_ERASE) {
+    ok = (ve_persist_erase() == 0);
   } else {
     ok = false;
   }
@@ -309,7 +324,8 @@ static void stream_loop(float *feats, InferenceResult *res) {
     }
     emit_inference_json(seq, (int)sc, (int)label, res, &dec, t1 - t0, t2 - t1, true);
     if (dec.cal_just_done) {
-      emit_cal_done_json(seq, &s_thr);
+      const int ps_rc = ve_persist_save(&s_thr, nullptr);
+      emit_cal_done_json(seq, &s_thr, ps_rc == 0);
     }
   }
 }
@@ -331,6 +347,14 @@ int main(void) {
   const VeThresholdConfig thr_cfg = ve_thr_default_config();
   ve_thr_init(&s_thr, &thr_cfg, (VeThresholdMode)VE_DEFAULT_THR_MODE);
 
+  VeCalPersistRecord saved_cal;
+  bool persist_loaded = false;
+  if (ve_persist_load(&saved_cal)) {
+    if (ve_persist_apply_to_state(&saved_cal, &s_thr) == 0) {
+      persist_loaded = true;
+    }
+  }
+
   char thr_s[32];
   fmt_f6(thr_s, sizeof(thr_s), VE_THRESHOLD);
 #ifdef VE_SKIP_SELFTEST
@@ -341,10 +365,15 @@ int main(void) {
   emit(snprintf(s_line, sizeof(s_line),
                 "{\"boot\":true,\"fw\":\"%s\",\"n\":%d,\"threshold\":%s,"
                 "\"thr_mode\":%u,\"snr_lut_n\":%u,\"clk\":\"%s\",\"cpu_hz\":%lu,"
+                "\"apb1_hz\":%lu,\"pll_168m\":%s,\"rx_buf\":%u,"
+                "\"persist_loaded\":%s,\"persist_seq\":%lu,"
                 "\"arena_used\":%u,\"arena_size\":%u,\"rc\":[%d,%d]}\r\n",
                 VE_FW_VERSION, n_selftest, thr_s,
                 (unsigned)s_thr.mode, (unsigned)s_thr.cfg.lut_n,
                 cycles_source(), (unsigned long)VE_CPU_HZ,
+                (unsigned long)board_apb1_hz(), board_pll_active() ? "true" : "false",
+                (unsigned)VE_UART_RX_BUF_SIZE,
+                persist_loaded ? "true" : "false", (unsigned long)ve_persist_last_seq(),
                 (unsigned)inference_arena_used(), (unsigned)inference_arena_size(), rc_f, rc_i));
   if (rc_f || rc_i) {
     emit(snprintf(s_line, sizeof(s_line), "{\"done\":true,\"error\":\"init\"}\r\n"));

@@ -143,6 +143,11 @@ def test_ctrl_frame_pack_unpack_and_mcu_cmd_json():
 
     assert streamer.SNR_TO_SC[-6] == 5
 
+    f_fsave = protocol.pack_mcu_cmd_json(13, {"op": "flash_save"})
+    assert protocol.unpack_ctrl_frame(f_fsave)["op"] == protocol.OP_FLASH_SAVE
+    f_ferase = protocol.pack_mcu_cmd_json(14, {"op": "flash_erase"})
+    assert protocol.unpack_ctrl_frame(f_ferase)["op"] == protocol.OP_FLASH_ERASE
+
     with pytest.raises(ValueError, match="unsupported mcu_cmd op"):
         protocol.pack_mcu_cmd_json(10, {"op": "drop_table"})
 
