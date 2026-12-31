@@ -65,6 +65,9 @@ static char s_line[640];
 /* 4 字节对齐，使 s_rx_frame + 8 可直接按 int16_t* 读取，零额外拷贝。 */
 alignas(4) static uint8_t s_rx_frame[VE_FRAME_TOTAL_LEN];
 static VeThresholdState s_thr;
+static uint32_t s_stream_frames = 0u;
+static uint32_t s_crc_errors = 0u;
+static uint32_t s_timeout_errors = 0u;
 
 static void emit(int n) {
   if (n > 0) uart_write(s_line, n < (int)sizeof(s_line) ? n : (int)sizeof(s_line) - 1);
@@ -163,13 +166,16 @@ static void emit_ctrl_ack_json(uint32_t seq, uint8_t op, bool ok, const VeThresh
                 "\"cal\":%u,\"cal_n\":%u,\"cal_target\":%u,\"alpha\":%s,"
                 "\"s0\":%s,\"iqr\":%s,\"tau_base\":%s,\"thr_static\":%s,\"snr_lut_n\":%u,"
                 "\"db_m\":%u,\"db_k\":%u,\"cal_mute\":%s,"
-                "\"persist_seq\":%lu,\"rx_ovr\":%lu}\r\n",
+                "\"persist_seq\":%lu,\"rx_ovr\":%lu,"
+                "\"rx_ok\":%lu,\"crc_err\":%lu,\"to_err\":%lu,\"stack_peak\":%lu}\r\n",
                 (unsigned long)seq, (unsigned)op, ok ? "true" : "false",
                 (unsigned)st->mode, (unsigned)st->cal_status, (unsigned)st->cal_count,
                 (unsigned)st->cal_target, alpha_s, s0_s, iqr_s, tau_s, base_s,
                 (unsigned)st->cfg.lut_n, (unsigned)st->debounce_m, (unsigned)st->debounce_k,
                 st->cal_mute ? "true" : "false",
-                (unsigned long)ve_persist_last_seq(), (unsigned long)uart_rx_overruns()));
+                (unsigned long)ve_persist_last_seq(), (unsigned long)uart_rx_overruns(),
+                (unsigned long)s_stream_frames, (unsigned long)s_crc_errors,
+                (unsigned long)s_timeout_errors, (unsigned long)board_stack_peak_bytes()));
 }
 
 static void emit_inference_json(uint32_t seq, int sc, int label, const InferenceResult *res,
@@ -204,6 +210,7 @@ static void handle_ctrl_frame(const uint8_t *frame) {
   const uint16_t got_crc = read_u16_le(frame + VE_CTRL_BODY_LEN);
   const uint16_t exp_crc = crc16_ccitt(frame, VE_CTRL_BODY_LEN);
   if (got_crc != exp_crc) {
+    ++s_crc_errors;
     emit(snprintf(s_line, sizeof(s_line),
                   "{\"stream\":true,\"seq\":%lu,\"error\":\"crc\",\"got\":%u,\"exp\":%u}\r\n",
                   (unsigned long)seq, (unsigned)got_crc, (unsigned)exp_crc));
@@ -218,7 +225,9 @@ static void handle_ctrl_frame(const uint8_t *frame) {
                            (VeCalibTargetMode)flags) == 0);
   } else if (op == VE_OP_CAL_RESET) {
     ve_thr_cal_reset(&s_thr);
+    board_watchdog_kick();
     ok = (ve_persist_erase() == 0);
+    board_watchdog_kick();
   } else if (op == VE_OP_GET_STATE) {
     ok = true;
   } else if (op == VE_OP_SET_DEBOUNCE) {
@@ -229,12 +238,18 @@ static void handle_ctrl_frame(const uint8_t *frame) {
   } else if (op == VE_OP_SET_CAL) {
     ok = (ve_thr_set_cal(&s_thr, param_f0, param_f1, param_f2, (VeCalibTargetMode)flags) == 0);
     if (ok) {
+      board_watchdog_kick();
       ok = (ve_persist_save(&s_thr, nullptr) == 0);
+      board_watchdog_kick();
     }
   } else if (op == VE_OP_FLASH_SAVE) {
+    board_watchdog_kick();
     ok = (ve_persist_save(&s_thr, nullptr) == 0);
+    board_watchdog_kick();
   } else if (op == VE_OP_FLASH_ERASE) {
+    board_watchdog_kick();
     ok = (ve_persist_erase() == 0);
+    board_watchdog_kick();
   } else {
     ok = false;
   }
@@ -247,6 +262,7 @@ static void stream_loop(float *feats, InferenceResult *res) {
                 VE_FRAME_TOTAL_LEN, VE_CTRL_TOTAL_LEN));
   VeThresholdDecision dec;
   for (;;) {
+    board_watchdog_kick();
     /* 同步帧头：0x56 0x45 ('V','E' 数据帧) 或 0x56 0x43 ('V','C' 控制帧) */
     uint8_t magic1 = 0u;
     int state = 0;
@@ -276,6 +292,7 @@ static void stream_loop(float *feats, InferenceResult *res) {
       const int expect = VE_CTRL_TOTAL_LEN - 2;
       const int got = uart_read_exact_timeout(s_rx_frame + 2, expect, VE_RX_BYTE_TIMEOUT_CYC);
       if (got < expect) {
+        ++s_timeout_errors;
         emit(snprintf(s_line, sizeof(s_line),
                       "{\"stream\":true,\"seq\":0,\"error\":\"timeout\",\"got\":%d,\"exp\":%d}\r\n",
                       got + 2, VE_CTRL_TOTAL_LEN));
@@ -288,6 +305,7 @@ static void stream_loop(float *feats, InferenceResult *res) {
     const int expect = VE_FRAME_TOTAL_LEN - 2;
     const int got = uart_read_exact_timeout(s_rx_frame + 2, expect, VE_RX_BYTE_TIMEOUT_CYC);
     if (got < expect) {
+      ++s_timeout_errors;
       emit(snprintf(s_line, sizeof(s_line),
                     "{\"stream\":true,\"seq\":0,\"error\":\"timeout\",\"got\":%d,\"exp\":%d}\r\n",
                     got + 2, VE_FRAME_TOTAL_LEN));
@@ -300,6 +318,7 @@ static void stream_loop(float *feats, InferenceResult *res) {
     const uint16_t got_crc = read_u16_le(s_rx_frame + VE_FRAME_HDR_LEN + VE_FRAME_PAYLOAD_LEN);
     const uint16_t exp_crc = crc16_ccitt(s_rx_frame, VE_FRAME_HDR_LEN + VE_FRAME_PAYLOAD_LEN);
     if (got_crc != exp_crc) {
+      ++s_crc_errors;
       emit(snprintf(s_line, sizeof(s_line),
                     "{\"stream\":true,\"seq\":%lu,\"error\":\"crc\",\"got\":%u,\"exp\":%u}\r\n",
                     (unsigned long)seq, (unsigned)got_crc, (unsigned)exp_crc));
@@ -322,9 +341,12 @@ static void stream_loop(float *feats, InferenceResult *res) {
                     (unsigned long)seq, rc));
       continue;
     }
+    ++s_stream_frames;
     emit_inference_json(seq, (int)sc, (int)label, res, &dec, t1 - t0, t2 - t1, true);
     if (dec.cal_just_done) {
+      board_watchdog_kick();
       const int ps_rc = ve_persist_save(&s_thr, nullptr);
+      board_watchdog_kick();
       emit_cal_done_json(seq, &s_thr, ps_rc == 0);
     }
   }
@@ -339,6 +361,7 @@ uint32_t GetCurrentTimeTicks() { return cycles_now(); }
 }  // namespace tflite
 
 int main(void) {
+  board_stack_paint();
   board_init();
   RegisterDebugLogCallback(tflm_log);
 
@@ -365,14 +388,16 @@ int main(void) {
   emit(snprintf(s_line, sizeof(s_line),
                 "{\"boot\":true,\"fw\":\"%s\",\"n\":%d,\"threshold\":%s,"
                 "\"thr_mode\":%u,\"snr_lut_n\":%u,\"clk\":\"%s\",\"cpu_hz\":%lu,"
-                "\"apb1_hz\":%lu,\"pll_168m\":%s,\"rx_buf\":%u,"
+                "\"apb1_hz\":%lu,\"pll_168m\":%s,\"iwdg\":%s,\"rst\":\"%s\","
+                "\"rx_buf\":%u,\"stack_size\":%lu,"
                 "\"persist_loaded\":%s,\"persist_seq\":%lu,"
                 "\"arena_used\":%u,\"arena_size\":%u,\"rc\":[%d,%d]}\r\n",
                 VE_FW_VERSION, n_selftest, thr_s,
                 (unsigned)s_thr.mode, (unsigned)s_thr.cfg.lut_n,
                 cycles_source(), (unsigned long)VE_CPU_HZ,
                 (unsigned long)board_apb1_hz(), board_pll_active() ? "true" : "false",
-                (unsigned)VE_UART_RX_BUF_SIZE,
+                board_iwdg_active() ? "true" : "false", board_reset_cause(),
+                (unsigned)VE_UART_RX_BUF_SIZE, (unsigned long)board_stack_size_bytes(),
                 persist_loaded ? "true" : "false", (unsigned long)ve_persist_last_seq(),
                 (unsigned)inference_arena_used(), (unsigned)inference_arena_size(), rc_f, rc_i));
   if (rc_f || rc_i) {
@@ -391,6 +416,7 @@ int main(void) {
   int tp = 0, fp = 0, tn = 0, fn = 0, errors = 0;
 
   for (int i = 0; i < VE_N_TEST_VECTORS; ++i) {
+    board_watchdog_kick();
     const uint32_t t0 = cycles_now();
     features_extract(g_test_vectors[i], feats);
     const uint32_t t1 = cycles_now();
@@ -421,10 +447,12 @@ int main(void) {
   const int done = VE_N_TEST_VECTORS - errors;
   emit(snprintf(s_line, sizeof(s_line),
                 "{\"done\":true,\"n\":%d,\"errors\":%d,\"tp\":%d,\"fp\":%d,\"tn\":%d,\"fn\":%d,"
-                "\"feat_cyc_avg\":%lu,\"feat_cyc_max\":%lu,\"inf_cyc_avg\":%lu,\"inf_cyc_max\":%lu}\r\n",
+                "\"feat_cyc_avg\":%lu,\"feat_cyc_max\":%lu,\"inf_cyc_avg\":%lu,\"inf_cyc_max\":%lu,"
+                "\"stack_peak\":%lu,\"stack_size\":%lu}\r\n",
                 done, errors, tp, fp, tn, fn,
                 (unsigned long)(done ? sum_feat / done : 0), (unsigned long)max_feat,
-                (unsigned long)(done ? sum_inf / done : 0), (unsigned long)max_inf));
+                (unsigned long)(done ? sum_inf / done : 0), (unsigned long)max_inf,
+                (unsigned long)board_stack_peak_bytes(), (unsigned long)board_stack_size_bytes()));
 #endif
 
   stream_loop(feats, &res);

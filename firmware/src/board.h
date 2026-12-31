@@ -13,6 +13,14 @@ extern "C" {
 void board_init(void);
 uint32_t board_apb1_hz(void);
 int board_pll_active(void);
+int board_iwdg_active(void);
+const char *board_reset_cause(void);
+void board_watchdog_kick(void);
+
+/* 8 KB 主栈高水印涂色与峰值检测（必须在 board_init 之前调用 paint）。 */
+void board_stack_paint(void);
+uint32_t board_stack_size_bytes(void);
+uint32_t board_stack_peak_bytes(void);
 
 void uart_write(const char *buf, int len);
 uint8_t uart_read_byte(void);

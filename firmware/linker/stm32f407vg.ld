@@ -14,7 +14,10 @@ MEMORY
 
 __flash_cal_start = ORIGIN(FLASH_CAL);
 __flash_cal_size  = LENGTH(FLASH_CAL);
-_estack = ORIGIN(RAM) + LENGTH(RAM);
+_estack       = ORIGIN(RAM) + LENGTH(RAM);
+__stack_end   = _estack;
+__stack_size  = _Min_Stack_Size;
+__stack_start = _estack - _Min_Stack_Size;
 
 SECTIONS
 {

@@ -30,9 +30,10 @@ def symbol_sizes(elf: pathlib.Path, nm_bin: str) -> dict[str, int]:
     return sizes
 
 
-def read_boot_arena(uart_log: pathlib.Path | None) -> tuple[int | None, int | None]:
+def read_uart_runtime_metrics(uart_log: pathlib.Path | None) -> tuple[int | None, int | None, int | None, int | None]:
     if not uart_log or not uart_log.exists():
-        return None, None
+        return None, None, None, None
+    arena_used = arena_size = stack_peak = stack_size = None
     for ln in uart_log.read_text(encoding="utf-8", errors="replace").splitlines():
         ln = ln.strip()
         if not ln.startswith("{"):
@@ -42,8 +43,17 @@ def read_boot_arena(uart_log: pathlib.Path | None) -> tuple[int | None, int | No
         except json.JSONDecodeError:
             continue
         if obj.get("boot") is True:
-            return obj.get("arena_used"), obj.get("arena_size")
-    return None, None
+            if "arena_used" in obj:
+                arena_used = obj.get("arena_used")
+                arena_size = obj.get("arena_size")
+            if "stack_size" in obj:
+                stack_size = obj.get("stack_size")
+        if obj.get("done") is True or obj.get("ctrl_ack") is True:
+            if isinstance(obj.get("stack_peak"), int):
+                stack_peak = max(stack_peak or 0, int(obj["stack_peak"]))
+            if isinstance(obj.get("stack_size"), int):
+                stack_size = int(obj["stack_size"])
+    return arena_used, arena_size, stack_peak, stack_size
 
 
 def main() -> int:
@@ -56,6 +66,7 @@ def main() -> int:
     ap.add_argument("--max-flash-total", type=int, default=1024 * 1024, help="总 Flash 上限")
     ap.add_argument("--max-ram", type=int, default=64 * 1024, help="总 RAM 上限")
     ap.add_argument("--max-arena", type=int, default=8 * 1024, help="TFLM tensor arena 实际占用上限")
+    ap.add_argument("--max-stack", type=int, default=6 * 1024, help="8 KB 主栈高水印峰值上限（默认 6,144 B = 75%）")
     ap.add_argument("--out", type=pathlib.Path)
     args = ap.parse_args()
 
@@ -66,7 +77,7 @@ def main() -> int:
                 + syms.get("g_test_scenarios", 0))
     model_bytes = syms.get("g_model_data", 0)
     flash_fw = sz["flash_total"] - tv_bytes
-    arena_used, arena_size = read_boot_arena(args.uart_log)
+    arena_used, arena_size, stack_peak, stack_size = read_uart_runtime_metrics(args.uart_log)
 
     checks = [
         {"name": "flash_firmware_bytes", "value": flash_fw, "limit": args.max_flash_fw, "ok": flash_fw <= args.max_flash_fw},
@@ -75,6 +86,8 @@ def main() -> int:
     ]
     if arena_used is not None:
         checks.append({"name": "arena_used_bytes", "value": arena_used, "limit": args.max_arena, "ok": arena_used <= args.max_arena})
+    if stack_peak is not None:
+        checks.append({"name": "stack_peak_bytes", "value": stack_peak, "limit": args.max_stack, "ok": 0 < stack_peak <= args.max_stack})
 
     report = {
         "elf": str(args.elf),
@@ -85,6 +98,8 @@ def main() -> int:
         "ram_total_bytes": sz["ram_total"],
         "arena_used_bytes": arena_used,
         "arena_size_bytes": arena_size,
+        "stack_peak_bytes": stack_peak,
+        "stack_size_bytes": stack_size,
         "checks": checks,
         "passed": all(c["ok"] for c in checks),
     }

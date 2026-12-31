@@ -331,6 +331,16 @@ def main() -> int:
     burst_got = burst_evt.wait(timeout=args.frame_timeout)
     ack_final = send_mcu_cmd(20009, {"op": "get_state"})
     rx_overruns = int((ack_final or {}).get("rx_ovr", -1))
+    diag_rx_ok = int((ack_final or {}).get("rx_ok", 0))
+    diag_crc_err = int((ack_final or {}).get("crc_err", 0))
+    diag_to_err = int((ack_final or {}).get("to_err", 0))
+    diag_stack_peak = int((ack_final or {}).get("stack_peak", 0))
+    diag_ok = (
+        diag_rx_ok >= len(selected) + 18
+        and diag_crc_err >= 1
+        and diag_to_err >= 1
+        and 0 < diag_stack_peak <= 6144
+    )
     burst_rx_ok = False
     if burst_got and 13300 in burst_res and 13301 in burst_res:
         d0 = max(abs(int(a) - int(b)) for a, b in zip(b0_g["q_out"], burst_res[13300]["q_out"]))
@@ -358,6 +368,7 @@ def main() -> int:
         and set_cal_ok
         and flash_persist_ok
         and burst_rx_ok
+        and diag_ok
     )
     result = {
         "device": args.device,
@@ -381,6 +392,11 @@ def main() -> int:
         "flash_persist_ok": flash_persist_ok,
         "burst_rx_ok": burst_rx_ok,
         "rx_overruns": rx_overruns,
+        "diag_ok": diag_ok,
+        "diag_rx_ok": diag_rx_ok,
+        "diag_crc_err": diag_crc_err,
+        "diag_to_err": diag_to_err,
+        "stack_peak_bytes": diag_stack_peak,
         "passed": ok,
     }
     if args.out:

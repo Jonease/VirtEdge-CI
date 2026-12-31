@@ -1,10 +1,11 @@
 {
-  "note": "STM32F407VG (Renode 1.15.3, SysTick @ 168 MHz) 去泄漏 CWRU 双模式 + 片上自适应阈值 + USART2 4 KB 中断环形缓冲 + Flash Sector 11 掉电持久化 + 可选 168 MHz PLL 基线，用于 CI 回归检查",
+  "note": "STM32F407VG (Renode 1.15.3, SysTick @ 168 MHz) 去泄漏 CWRU 双模式 + 片上自适应阈值 + USART2 4 KB 中断环形缓冲 + Flash Sector 11 持久化 + 8 KB 栈高水印 + 可选 168 MHz PLL/IWDG 基线，用于 CI 回归检查",
   "renode_version": "1.15.3",
   "cpu_hz": 168000000,
   "feat_cyc_avg": 77305,
   "inf_cyc_avg": 16539,
-  "flash_firmware_bytes": 69980,
-  "ram_total_bytes": 27520,
-  "arena_used_bytes": 2260
+  "flash_firmware_bytes": 70568,
+  "ram_total_bytes": 27540,
+  "arena_used_bytes": 2260,
+  "stack_peak_bytes": 1632
 }

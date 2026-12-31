@@ -9,8 +9,83 @@
 #define VE_HSE_HZ 8000000u
 #endif
 
+#define VE_STACK_CANARY 0xA5A5A5A5u
+
+extern uint32_t __stack_start[];
+extern uint32_t __stack_end[];
+
 static uint32_t s_apb1_hz = 16000000u;
 static int s_pll_active = 0;
+static const char *s_reset_cause = "por";
+
+__attribute__((noinline)) void board_stack_paint(void) {
+  const uintptr_t lo = (uintptr_t)__stack_start;
+  const uintptr_t sp = (uintptr_t)__get_MSP();
+  /* 留出 64 字节安全裕量，避免触碰当前栈帧 */
+  if (sp <= lo + 64u) return;
+  uintptr_t hi = (sp - 64u) & ~(uintptr_t)3u;
+  if (hi > (uintptr_t)__stack_end) hi = (uintptr_t)__stack_end;
+  volatile uint32_t *p = (volatile uint32_t *)lo;
+  volatile uint32_t *end = (volatile uint32_t *)hi;
+  while (p < end) {
+    *p++ = VE_STACK_CANARY;
+  }
+}
+
+uint32_t board_stack_size_bytes(void) {
+  return (uint32_t)((uintptr_t)__stack_end - (uintptr_t)__stack_start);
+}
+
+uint32_t board_stack_peak_bytes(void) {
+  const volatile uint32_t *p = (const volatile uint32_t *)__stack_start;
+  const volatile uint32_t *end = (const volatile uint32_t *)__stack_end;
+  while (p < end && *p == VE_STACK_CANARY) {
+    ++p;
+  }
+  return (uint32_t)((uintptr_t)end - (uintptr_t)p);
+}
+
+static void latch_reset_cause(void) {
+  const uint32_t csr = RCC->CSR;
+  if (csr & RCC_CSR_IWDGRSTF) s_reset_cause = "iwdg";
+  else if (csr & RCC_CSR_WWDGRSTF) s_reset_cause = "wwdg";
+  else if (csr & RCC_CSR_SFTRSTF) s_reset_cause = "sw";
+  else if (csr & RCC_CSR_PORRSTF) s_reset_cause = "por";
+  else if (csr & RCC_CSR_PINRSTF) s_reset_cause = "pin";
+  else if (csr & RCC_CSR_LPWRRSTF) s_reset_cause = "lpwr";
+  else s_reset_cause = "unknown";
+  RCC->CSR |= RCC_CSR_RMVF;
+}
+
+const char *board_reset_cause(void) { return s_reset_cause; }
+
+#ifdef VE_HW_IWDG
+static void iwdg_init_4s(void) {
+  IWDG->KR = 0x5555u; /* 解锁 PR / RLR 写保护 */
+  IWDG->PR = 4u;      /* /64 -> 32 kHz / 64 = 500 Hz */
+  IWDG->RLR = 2000u;  /* 2000 ticks -> ~4.0 s 超时 */
+  uint32_t wait = 100000u;
+  while ((IWDG->SR & (IWDG_SR_PVU | IWDG_SR_RVU)) && wait > 0u) {
+    --wait;
+  }
+  IWDG->KR = 0xAAAAu;
+  IWDG->KR = 0xCCCCu;
+}
+#endif
+
+void board_watchdog_kick(void) {
+#ifdef VE_HW_IWDG
+  IWDG->KR = 0xAAAAu;
+#endif
+}
+
+int board_iwdg_active(void) {
+#ifdef VE_HW_IWDG
+  return 1;
+#else
+  return 0;
+#endif
+}
 
 /* ------------------------------------------------------------------ 可选真板 168 MHz PLL 时钟 */
 #ifdef VE_HW_PLL_168MHZ
@@ -131,6 +206,7 @@ void uart_write(const char *buf, int len) {
 
 uint8_t uart_read_byte(void) {
   while (s_rx_head == s_rx_tail) {
+    board_watchdog_kick();
   }
   __DMB();
   const uint16_t tail = s_rx_tail;
@@ -149,6 +225,7 @@ void uart_read_exact(uint8_t *buf, int len) {
 int uart_read_byte_timeout(uint32_t timeout_cycles) {
   const uint32_t start = cycles_now();
   while (s_rx_head == s_rx_tail) {
+    board_watchdog_kick();
     if ((uint32_t)(cycles_now() - start) >= timeout_cycles) {
       return -1;
     }
@@ -207,9 +284,13 @@ uint32_t cycles_now(void) {
 const char *cycles_source(void) { return s_use_dwt ? "dwt" : "systick"; }
 
 void board_init(void) {
+  latch_reset_cause();
 #ifdef VE_HW_PLL_168MHZ
   clock_init_pll_168mhz();
 #endif
   uart_init();
   cycles_init();
+#ifdef VE_HW_IWDG
+  iwdg_init_4s();
+#endif
 }
