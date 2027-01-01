@@ -288,13 +288,12 @@
     let client = null;
     let pollTimer = null;
     let transport = "ws";
-    let lastHttpId = 0;
-    let state = resetState();
-    let streamCfg = { mode: "auto", snr_db: null, asset_shift: 1.0, paused: false };
-    let mcuThr = { mode: 1, cal: 0, alpha: 1.0, s0: null, iqr: null, tau_base: null, snr_lut_n: 6, db_m: 1, db_k: 1 };
-    let hwState = { persist_loaded: false, persist_seq: 0, rx_ovr: 0, pll_168m: false, apb1_hz: null, rx_buf: null };
+    let connectSeq = 0;
+    let activeDevice = "";
+    const deviceSessions = new Map();
+    let state = createDeviceSession();
 
-    function resetState() {
+    function createDeviceSession() {
       return {
         threshold: 3.218918,
         cpuHz: 168000000,
@@ -304,7 +303,30 @@
         tp: 0, fp: 0, tn: 0, fn: 0,
         sumFeat: 0, sumInf: 0,
         history: [],
+        lastHttpId: 0,
+        online: false,
+        streamReady: false,
+        boot: null,
+        lastBootJson: null,
+        summary: null,
+        lastSummaryJson: null,
+        lastCalDoneJson: null,
+        summaryText: "等待数据…",
+        streamCfg: { mode: "auto", snr_db: null, asset_shift: 1.0, paused: false },
+        mcuThr: { mode: 1, cal: 0, alpha: 1.0, s0: null, iqr: null, tau_base: null, snr_lut_n: 6, db_m: 1, db_k: 1 },
+        hwState: { persist_loaded: false, persist_seq: 0, rx_ovr: 0, pll_168m: false, apb1_hz: null, rx_buf: null },
       };
+    }
+
+    function getDeviceSession(dev) {
+      if (!deviceSessions.has(dev)) {
+        deviceSessions.set(dev, createDeviceSession());
+      }
+      return deviceSessions.get(dev);
+    }
+
+    function currentDevice() {
+      return activeDevice || document.getElementById("dev-id").value.trim() || "virtedge-01";
     }
 
     const scoreChart = new Chart(document.getElementById("scoreChart"), {
@@ -370,33 +392,40 @@
       document.getElementById(textId).textContent = text;
     }
 
+    function setSummaryLine(text) {
+      state.summaryText = text;
+      document.getElementById("summary-line").textContent = text;
+    }
+
     function renderStreamCfg() {
+      const cfg = state.streamCfg;
       for (const m of ["auto", "normal", "fault"]) {
         const el = document.getElementById("mode-" + m);
-        if (m === streamCfg.mode) {
+        if (m === cfg.mode) {
           el.className = m === "fault" ? "danger-active" : "active";
         } else {
           el.className = "";
         }
       }
       const snrEl = document.getElementById("snr-select");
-      snrEl.value = streamCfg.snr_db == null ? "clean" : String(streamCfg.snr_db);
+      snrEl.value = cfg.snr_db == null ? "clean" : String(cfg.snr_db);
       const shiftEl = document.getElementById("shift-select");
-      const shiftVal = Number(streamCfg.asset_shift || 1.0).toFixed(1);
+      const shiftVal = Number(cfg.asset_shift || 1.0).toFixed(1);
       if ([...shiftEl.options].some(o => o.value === shiftVal)) shiftEl.value = shiftVal;
       const pauseBtn = document.getElementById("btn-pause");
-      pauseBtn.textContent = streamCfg.paused ? "继续推流" : "暂停推流";
-      pauseBtn.className = streamCfg.paused ? "active" : "";
-      const snrText = streamCfg.snr_db == null ? "clean" : `${streamCfg.snr_db} dB`;
+      pauseBtn.textContent = cfg.paused ? "继续推流" : "暂停推流";
+      pauseBtn.className = cfg.paused ? "active" : "";
+      const snrText = cfg.snr_db == null ? "clean" : `${cfg.snr_db} dB`;
       document.getElementById("stream-cfg-hint").textContent =
-        `模式: ${streamCfg.mode} · SNR: ${snrText} · 偏移: ${shiftVal}×${streamCfg.paused ? " · 已暂停" : ""}`;
+        `模式: ${cfg.mode} · SNR: ${snrText} · 偏移: ${shiftVal}×${cfg.paused ? " · 已暂停" : ""}`;
     }
 
     function renderHwState() {
-      const seq = Number(hwState.persist_seq || 0);
-      const ovr = Number(hwState.rx_ovr || 0);
-      const pllTag = hwState.pll_168m ? " · 168M PLL" : "";
-      const flashTag = seq > 0 ? `Flash #${seq}${hwState.persist_loaded ? "✓" : ""}` : "Flash 空";
+      const hw = state.hwState;
+      const seq = Number(hw.persist_seq || 0);
+      const ovr = Number(hw.rx_ovr || 0);
+      const pllTag = hw.pll_168m ? " · 168M PLL" : "";
+      const flashTag = seq > 0 ? `Flash #${seq}${hw.persist_loaded ? "✓" : ""}` : "Flash 空";
       const cls = ovr > 0 ? "offline" : (seq > 0 ? "online" : "");
       setPill("hw-pill", "hw-state", cls, `${flashTag} · rx_ovr ${ovr}${pllTag}`);
     }
@@ -416,9 +445,9 @@
     }
 
     function exportHistory(fmt) {
-      const dev = (document.getElementById("dev-id").value.trim() || "virtedge-01").replace(/[^a-zA-Z0-9_-]/g, "_");
+      const dev = currentDevice().replace(/[^a-zA-Z0-9_-]/g, "_");
       if (!state.history.length) {
-        document.getElementById("summary-line").textContent = "暂无可导出的推理记录。";
+        setSummaryLine("暂无可导出的推理记录。");
         return;
       }
       let content, mime, ext;
@@ -445,35 +474,143 @@
       a.click();
       document.body.removeChild(a);
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      document.getElementById("summary-line").textContent = `已导出 ${state.history.length} 条遥测记录 (${ext.toUpperCase()})`;
+      setSummaryLine(`已导出 ${state.history.length} 条遥测记录 (${ext.toUpperCase()})`);
     }
 
     function renderThrState() {
-      const mName = THR_MODE_NAMES[mcuThr.mode] || "snr_lut";
+      const thr = state.mcuThr;
+      const hw = state.hwState;
+      const mName = THR_MODE_NAMES[thr.mode] || "snr_lut";
       for (const key of THR_MODE_NAMES) {
         const el = document.getElementById("thr-" + key);
         if (el) el.className = key === mName ? "active" : "";
       }
       const dbSel = document.getElementById("debounce-select");
-      const dbVal = `${mcuThr.db_m || 1}:${mcuThr.db_k || 1}`;
+      const dbVal = `${thr.db_m || 1}:${thr.db_k || 1}`;
       if (dbSel && [...dbSel.options].some(o => o.value === dbVal)) dbSel.value = dbVal;
-      const calLabel = CAL_STATUS_TEXT[mcuThr.cal] || "未开启";
-      const extra = mcuThr.cal === 2 && mcuThr.alpha != null
-        ? ` · α=${Number(mcuThr.alpha).toFixed(2)}${mcuThr.s0 != null ? ` (s0=${Number(mcuThr.s0).toFixed(2)}, IQR=${Number(mcuThr.iqr).toFixed(2)})` : ""}`
+      const calLabel = CAL_STATUS_TEXT[thr.cal] || "未开启";
+      const extra = thr.cal === 2 && thr.alpha != null
+        ? ` · α=${Number(thr.alpha).toFixed(2)}${thr.s0 != null ? ` (s0=${Number(thr.s0).toFixed(2)}, IQR=${Number(thr.iqr).toFixed(2)})` : ""}`
         : "";
-      const dbTag = (mcuThr.db_k || 1) > 1 ? ` · 防抖 ${mcuThr.db_m}/${mcuThr.db_k}` : "";
-      const flashTag = (hwState.persist_seq || 0) > 0 ? ` · Flash #${hwState.persist_seq}` : "";
+      const dbTag = (thr.db_k || 1) > 1 ? ` · 防抖 ${thr.db_m}/${thr.db_k}` : "";
+      const flashTag = (hw.persist_seq || 0) > 0 ? ` · Flash #${hw.persist_seq}` : "";
       document.getElementById("thr-cfg-hint").textContent = `模式: ${mName} · 校准: ${calLabel}${extra}${dbTag}${flashTag}`;
-      const pillCls = mcuThr.cal === 1 ? "connecting" : (mcuThr.cal === 2 ? "online" : "stream");
+      const pillCls = thr.cal === 1 ? "connecting" : (thr.cal === 2 ? "online" : "stream");
       setPill("cal-pill", "cal-state", pillCls,
-        mcuThr.cal === 2 ? `${mName} · α=${Number(mcuThr.alpha).toFixed(2)}` : `${mName} · ${calLabel}`);
+        thr.cal === 2 ? `${mName} · α=${Number(thr.alpha).toFixed(2)}` : `${mName} · ${calLabel}`);
       renderHwState();
     }
 
-    function sendCmd(patch) {
-      streamCfg = { ...streamCfg, ...patch };
+    function renderBootMeta() {
+      const msg = state.boot;
+      if (msg) {
+        if (state.streamCount === 0) {
+          document.getElementById("kpi-fw").textContent = `FW: ${msg.fw || "?"} · 自测=${msg.n ?? "?"}`;
+        }
+        if (msg.arena_used != null) {
+          document.getElementById("kpi-arena").textContent = `${msg.arena_used} B`;
+          const pllText = msg.pll_168m ? "168M PLL" : "HSI 16M";
+          const rxText = msg.rx_buf ? ` · RX ${msg.rx_buf} B` : "";
+          document.getElementById("kpi-clk").textContent = `配额 ${msg.arena_size} B · ${msg.clk || "?"} · ${pllText}${rxText}`;
+        } else {
+          document.getElementById("kpi-arena").textContent = "—";
+          document.getElementById("kpi-clk").textContent = "时钟源: —";
+        }
+      } else {
+        if (state.streamCount === 0) document.getElementById("kpi-fw").textContent = "FW: —";
+        document.getElementById("kpi-arena").textContent = "—";
+        document.getElementById("kpi-clk").textContent = "时钟源: —";
+      }
+    }
+
+    function renderKpisFromState() {
+      document.getElementById("kpi-count").textContent = String(state.count);
+      const anomEl = document.getElementById("kpi-anom");
+      anomEl.textContent = String(state.anomalies);
+      anomEl.className = "kpi-value " + (state.anomalies > 0 ? "danger" : "ok");
+      if (state.count === 0) {
+        document.getElementById("kpi-cm").textContent = "TP/FP/TN/FN: —";
+        document.getElementById("kpi-score").textContent = "—";
+        document.getElementById("kpi-thr").textContent = `阈值: ${state.threshold.toFixed(4)} · LUT=${state.mcuThr.snr_lut_n}档`;
+        document.getElementById("kpi-inf").textContent = "—";
+        document.getElementById("kpi-feat").textContent = "特征提取: —";
+        return;
+      }
+      if (state.streamCount > 0) {
+        document.getElementById("kpi-fw").textContent = `实时流式帧: ${state.streamCount} · 总计 ${state.count}`;
+      }
+      const avgInf = state.sumInf / state.count;
+      const avgFeat = state.sumFeat / state.count;
+      const infUs = (avgInf * 1e6 / state.cpuHz).toFixed(1);
+      const featUs = (avgFeat * 1e6 / state.cpuHz).toFixed(1);
+      const last = state.history[state.history.length - 1];
+      const effThr = last && typeof last.thr === "number" ? last.thr : state.threshold;
+      const snrDisp = last && typeof last.snr === "number" ? `${last.snr.toFixed(1)} dB (B${last.bin ?? 0})` : "—";
+      document.getElementById("kpi-cm").textContent = `TP ${state.tp} / FP ${state.fp} / TN ${state.tn} / FN ${state.fn}`;
+      document.getElementById("kpi-score").textContent = last ? Number(last.score).toFixed(4) : "—";
+      document.getElementById("kpi-thr").textContent = `阈值: ${effThr.toFixed(4)} · SNR: ${snrDisp}`;
+      document.getElementById("kpi-inf").textContent = `${Math.round(avgInf).toLocaleString()} cyc`;
+      document.getElementById("kpi-feat").textContent = `推理 ≈${infUs} µs · 特征 ≈${featUs} µs`;
+    }
+
+    function buildEventRow(msg) {
+      const tr = document.createElement("tr");
+      const effThr = typeof msg.thr === "number" ? msg.thr : state.threshold;
+      const snrDisp = typeof msg.snr === "number" ? `${msg.snr.toFixed(1)} dB (B${msg.bin ?? 0})` : "—";
+      const totalUs = (((msg.feat_cyc || 0) + (msg.inf_cyc || 0)) * 1e6 / state.cpuHz).toFixed(1);
+      const scText = msg.sc != null ? (SCENARIO_LABELS[msg.sc] || `#${msg.sc}`) : "—";
+      const rxTag = msg.stream ? '<span class="tag rx">RX</span>' : "";
+      const calTag = msg.cal === 1 ? '<span class="tag cal">CAL</span>' : "";
+      const labText = msg.label === 1 ? "故障" : (msg.label === 0 ? "正常" : "未知");
+      tr.innerHTML = `
+        <td>#${msg.seq}</td>
+        <td>${scText}${rxTag}${calTag}</td>
+        <td>${labText}</td>
+        <td>${Number(msg.score).toFixed(4)}</td>
+        <td>${effThr.toFixed(3)} / ${snrDisp}</td>
+        <td><span class="tag ${msg.anomaly ? "anom" : "norm"}">${msg.anomaly ? "ANOMALY" : "NORMAL"}</span></td>
+        <td>${(msg.feat_cyc || 0).toLocaleString()}</td>
+        <td>${(msg.inf_cyc || 0).toLocaleString()}</td>
+        <td>${totalUs} µs</td>`;
+      return tr;
+    }
+
+    function renderDeviceView() {
+      setPill("dev-pill", "dev-state", state.online ? "online" : "offline", state.online ? "MCU 在线" : "MCU 离线");
+      setPill("stream-pill", "stream-state", state.streamReady ? "stream" : "",
+              state.streamReady ? "UART RX 流式就绪" : "等待流式就绪");
       renderStreamCfg();
-      const dev = document.getElementById("dev-id").value.trim() || "virtedge-01";
+      renderThrState();
+      renderBootMeta();
+      renderKpisFromState();
+      document.getElementById("summary-line").textContent = state.summaryText;
+
+      const recentChart = state.history.slice(-MAX_POINTS);
+      scoreChart.data.labels = recentChart.map(m => `#${m.seq}`);
+      scoreChart.data.datasets[0].data = recentChart.map(m => Math.max(Number(m.score), 1e-4));
+      scoreChart.data.datasets[0].pointBackgroundColor = recentChart.map(m => (m.anomaly ? "#f85149" : "#3fb950"));
+      scoreChart.data.datasets[1].data = recentChart.map(m => Math.max(typeof m.thr === "number" ? m.thr : state.threshold, 1e-4));
+      scoreChart.update();
+
+      cycChart.data.labels = recentChart.map(m => `#${m.seq}`);
+      cycChart.data.datasets[0].data = recentChart.map(m => m.feat_cyc);
+      cycChart.data.datasets[1].data = recentChart.map(m => m.inf_cyc);
+      cycChart.update();
+
+      const tbody = document.getElementById("event-body");
+      tbody.innerHTML = "";
+      const recentRows = state.history.slice(-60);
+      const frag = document.createDocumentFragment();
+      for (let i = recentRows.length - 1; i >= 0; i--) {
+        frag.appendChild(buildEventRow(recentRows[i]));
+      }
+      tbody.appendChild(frag);
+    }
+
+    function sendCmd(patch) {
+      state.streamCfg = { ...state.streamCfg, ...patch };
+      renderStreamCfg();
+      const dev = currentDevice();
       if (transport === "http") {
         fetch(`/api/cmd?device=${encodeURIComponent(dev)}`, {
           method: "POST",
@@ -487,7 +624,7 @@
     }
 
     function sendMcuCmd(payload) {
-      const dev = document.getElementById("dev-id").value.trim() || "virtedge-01";
+      const dev = currentDevice();
       if (transport === "http") {
         fetch(`/api/mcu_cmd?device=${encodeURIComponent(dev)}`, {
           method: "POST",
@@ -501,92 +638,74 @@
     }
 
     function clearData() {
-      const prevThr = state.threshold;
-      const prevHz = state.cpuHz;
-      state = resetState();
-      state.threshold = prevThr;
-      state.cpuHz = prevHz;
-      scoreChart.data.labels = [];
-      scoreChart.data.datasets[0].data = [];
-      scoreChart.data.datasets[0].pointBackgroundColor = [];
-      scoreChart.data.datasets[1].data = [];
-      scoreChart.update();
-      cycChart.data.labels = [];
-      cycChart.data.datasets[0].data = [];
-      cycChart.data.datasets[1].data = [];
-      cycChart.update();
-      document.getElementById("event-body").innerHTML = "";
-      document.getElementById("kpi-count").textContent = "0";
-      document.getElementById("kpi-anom").textContent = "0";
-      document.getElementById("kpi-anom").className = "kpi-value ok";
-      document.getElementById("kpi-cm").textContent = "TP/FP/TN/FN: —";
-      document.getElementById("kpi-score").textContent = "—";
-      document.getElementById("kpi-inf").textContent = "—";
-      document.getElementById("kpi-feat").textContent = "特征提取: —";
-      document.getElementById("summary-line").textContent = "已清空，等待数据…";
+      state.count = 0;
+      state.streamCount = 0;
+      state.anomalies = 0;
+      state.tp = 0;
+      state.fp = 0;
+      state.tn = 0;
+      state.fn = 0;
+      state.sumFeat = 0;
+      state.sumInf = 0;
+      state.history = [];
+      state.summaryText = "已清空，等待数据…";
+      renderDeviceView();
     }
 
     function handleBoot(msg) {
       if (!msg) return;
+      state.boot = msg;
       if (typeof msg.threshold === "number") state.threshold = msg.threshold;
       if (typeof msg.cpu_hz === "number") state.cpuHz = msg.cpu_hz;
-      if (typeof msg.thr_mode === "number" && state.count === 0 && mcuThr.cal === 0) mcuThr.mode = msg.thr_mode;
-      if (typeof msg.snr_lut_n === "number") mcuThr.snr_lut_n = msg.snr_lut_n;
-      if (typeof msg.persist_loaded === "boolean") hwState.persist_loaded = msg.persist_loaded;
-      if (typeof msg.persist_seq === "number" && state.count === 0) hwState.persist_seq = msg.persist_seq;
-      if (typeof msg.pll_168m === "boolean") hwState.pll_168m = msg.pll_168m;
-      if (typeof msg.apb1_hz === "number") hwState.apb1_hz = msg.apb1_hz;
-      if (typeof msg.rx_buf === "number") hwState.rx_buf = msg.rx_buf;
+      if (typeof msg.thr_mode === "number" && state.count === 0 && state.mcuThr.cal === 0) state.mcuThr.mode = msg.thr_mode;
+      if (typeof msg.snr_lut_n === "number") state.mcuThr.snr_lut_n = msg.snr_lut_n;
+      if (typeof msg.persist_loaded === "boolean") state.hwState.persist_loaded = msg.persist_loaded;
+      if (typeof msg.persist_seq === "number" && state.count === 0) state.hwState.persist_seq = msg.persist_seq;
+      if (typeof msg.pll_168m === "boolean") state.hwState.pll_168m = msg.pll_168m;
+      if (typeof msg.apb1_hz === "number") state.hwState.apb1_hz = msg.apb1_hz;
+      if (typeof msg.rx_buf === "number") state.hwState.rx_buf = msg.rx_buf;
       renderThrState();
-      if (state.streamCount === 0) {
-        document.getElementById("kpi-fw").textContent = `FW: ${msg.fw || "?"} · 自测=${msg.n ?? "?"}`;
-      }
+      renderBootMeta();
       if (state.count === 0) {
-        document.getElementById("kpi-thr").textContent = `阈值: ${state.threshold.toFixed(4)} · LUT=${mcuThr.snr_lut_n}档`;
-      }
-      if (msg.arena_used != null) {
-        document.getElementById("kpi-arena").textContent = `${msg.arena_used} B`;
-        const pllText = msg.pll_168m ? "168M PLL" : "HSI 16M";
-        const rxText = msg.rx_buf ? ` · RX ${msg.rx_buf} B` : "";
-        document.getElementById("kpi-clk").textContent = `配额 ${msg.arena_size} B · ${msg.clk || "?"} · ${pllText}${rxText}`;
+        document.getElementById("kpi-thr").textContent = `阈值: ${state.threshold.toFixed(4)} · LUT=${state.mcuThr.snr_lut_n}档`;
       }
     }
 
     function handleCtrlAck(msg) {
       if (!msg) return;
-      if (typeof msg.mode === "number") mcuThr.mode = msg.mode;
-      if (typeof msg.cal === "number") mcuThr.cal = msg.cal;
-      if (typeof msg.alpha === "number") mcuThr.alpha = msg.alpha;
-      if (typeof msg.s0 === "number") mcuThr.s0 = msg.s0;
-      if (typeof msg.iqr === "number") mcuThr.iqr = msg.iqr;
-      if (typeof msg.tau_base === "number") mcuThr.tau_base = msg.tau_base;
-      if (typeof msg.db_m === "number") mcuThr.db_m = msg.db_m;
-      if (typeof msg.db_k === "number") mcuThr.db_k = msg.db_k;
-      if (typeof msg.persist_seq === "number") hwState.persist_seq = msg.persist_seq;
-      if (typeof msg.rx_ovr === "number") hwState.rx_ovr = msg.rx_ovr;
+      if (typeof msg.mode === "number") state.mcuThr.mode = msg.mode;
+      if (typeof msg.cal === "number") state.mcuThr.cal = msg.cal;
+      if (typeof msg.alpha === "number") state.mcuThr.alpha = msg.alpha;
+      if (typeof msg.s0 === "number") state.mcuThr.s0 = msg.s0;
+      if (typeof msg.iqr === "number") state.mcuThr.iqr = msg.iqr;
+      if (typeof msg.tau_base === "number") state.mcuThr.tau_base = msg.tau_base;
+      if (typeof msg.db_m === "number") state.mcuThr.db_m = msg.db_m;
+      if (typeof msg.db_k === "number") state.mcuThr.db_k = msg.db_k;
+      if (typeof msg.persist_seq === "number") state.hwState.persist_seq = msg.persist_seq;
+      if (typeof msg.rx_ovr === "number") state.hwState.rx_ovr = msg.rx_ovr;
       renderThrState();
     }
 
     function handleCalDone(msg) {
       if (!msg) return;
-      mcuThr.cal = 2;
-      if (typeof msg.mode === "number") mcuThr.mode = msg.mode;
-      if (typeof msg.alpha === "number") mcuThr.alpha = msg.alpha;
-      if (typeof msg.s0 === "number") mcuThr.s0 = msg.s0;
-      if (typeof msg.iqr === "number") mcuThr.iqr = msg.iqr;
-      if (typeof msg.tau_base === "number") mcuThr.tau_base = msg.tau_base;
-      if (typeof msg.persist_seq === "number") hwState.persist_seq = msg.persist_seq;
+      state.mcuThr.cal = 2;
+      if (typeof msg.mode === "number") state.mcuThr.mode = msg.mode;
+      if (typeof msg.alpha === "number") state.mcuThr.alpha = msg.alpha;
+      if (typeof msg.s0 === "number") state.mcuThr.s0 = msg.s0;
+      if (typeof msg.iqr === "number") state.mcuThr.iqr = msg.iqr;
+      if (typeof msg.tau_base === "number") state.mcuThr.tau_base = msg.tau_base;
+      if (typeof msg.persist_seq === "number") state.hwState.persist_seq = msg.persist_seq;
       try {
-        const dev = document.getElementById("dev-id").value.trim() || "virtedge-01";
+        const dev = currentDevice();
         localStorage.setItem(`virtedge_cal_${dev}`, JSON.stringify({
-          alpha: mcuThr.alpha, s0: mcuThr.s0 || 0, iqr: mcuThr.iqr || 0,
-          target_mode: mcuThr.mode === 2 ? "asset" : "asset_snr",
+          alpha: state.mcuThr.alpha, s0: state.mcuThr.s0 || 0, iqr: state.mcuThr.iqr || 0,
+          target_mode: state.mcuThr.mode === 2 ? "asset" : "asset_snr",
         }));
       } catch {}
       renderThrState();
       const persistNote = msg.persist_saved ? ` · 已写入 Flash #${msg.persist_seq}` : "";
-      document.getElementById("summary-line").textContent =
-        `设备基线校准完成 (N=${msg.cal_n}) · s0=${Number(msg.s0).toFixed(3)} · IQR=${Number(msg.iqr).toFixed(3)} · τ=${Number(msg.tau_base).toFixed(3)} (α=${Number(msg.alpha).toFixed(2)})${persistNote}`;
+      setSummaryLine(
+        `设备基线校准完成 (N=${msg.cal_n}) · s0=${Number(msg.s0).toFixed(3)} · IQR=${Number(msg.iqr).toFixed(3)} · τ=${Number(msg.tau_base).toFixed(3)} (α=${Number(msg.alpha).toFixed(2)})${persistNote}`);
     }
 
     function handleInference(msg) {
@@ -605,33 +724,16 @@
       state.sumInf += msg.inf_cyc || 0;
 
       const effThr = typeof msg.thr === "number" ? msg.thr : state.threshold;
-      if (typeof msg.mode === "number" && msg.mode !== mcuThr.mode) {
-        mcuThr.mode = msg.mode;
+      if (typeof msg.mode === "number" && msg.mode !== state.mcuThr.mode) {
+        state.mcuThr.mode = msg.mode;
         renderThrState();
       }
-      if (typeof msg.cal === "number" && msg.cal !== mcuThr.cal) {
-        mcuThr.cal = msg.cal;
+      if (typeof msg.cal === "number" && msg.cal !== state.mcuThr.cal) {
+        state.mcuThr.cal = msg.cal;
         renderThrState();
       }
 
-      const avgInf = state.sumInf / state.count;
-      const avgFeat = state.sumFeat / state.count;
-      const infUs = (avgInf * 1e6 / state.cpuHz).toFixed(1);
-      const featUs = (avgFeat * 1e6 / state.cpuHz).toFixed(1);
-
-      document.getElementById("kpi-count").textContent = String(state.count);
-      if (state.streamCount > 0) {
-        document.getElementById("kpi-fw").textContent = `实时流式帧: ${state.streamCount} · 总计 ${state.count}`;
-      }
-      const anomEl = document.getElementById("kpi-anom");
-      anomEl.textContent = String(state.anomalies);
-      anomEl.className = "kpi-value " + (state.anomalies > 0 ? "danger" : "ok");
-      document.getElementById("kpi-cm").textContent = `TP ${state.tp} / FP ${state.fp} / TN ${state.tn} / FN ${state.fn}`;
-      document.getElementById("kpi-score").textContent = Number(msg.score).toFixed(4);
-      const snrDisp = typeof msg.snr === "number" ? `${msg.snr.toFixed(1)} dB (B${msg.bin ?? 0})` : "—";
-      document.getElementById("kpi-thr").textContent = `阈值: ${effThr.toFixed(4)} · SNR: ${snrDisp}`;
-      document.getElementById("kpi-inf").textContent = `${Math.round(avgInf).toLocaleString()} cyc`;
-      document.getElementById("kpi-feat").textContent = `推理 ≈${infUs} µs · 特征 ≈${featUs} µs`;
+      renderKpisFromState();
 
       const pushCap = (arr, v) => { arr.push(v); if (arr.length > MAX_POINTS) arr.shift(); };
       pushCap(scoreChart.data.labels, `#${msg.seq}`);
@@ -646,37 +748,22 @@
       cycChart.update();
 
       const tbody = document.getElementById("event-body");
-      const tr = document.createElement("tr");
-      const totalUs = (((msg.feat_cyc || 0) + (msg.inf_cyc || 0)) * 1e6 / state.cpuHz).toFixed(1);
-      const scText = msg.sc != null ? (SCENARIO_LABELS[msg.sc] || `#${msg.sc}`) : "—";
-      const rxTag = msg.stream ? '<span class="tag rx">RX</span>' : "";
-      const calTag = msg.cal === 1 ? '<span class="tag cal">CAL</span>' : "";
-      const labText = msg.label === 1 ? "故障" : (msg.label === 0 ? "正常" : "未知");
-      tr.innerHTML = `
-        <td>#${msg.seq}</td>
-        <td>${scText}${rxTag}${calTag}</td>
-        <td>${labText}</td>
-        <td>${Number(msg.score).toFixed(4)}</td>
-        <td>${effThr.toFixed(3)} / ${snrDisp}</td>
-        <td><span class="tag ${msg.anomaly ? "anom" : "norm"}">${msg.anomaly ? "ANOMALY" : "NORMAL"}</span></td>
-        <td>${(msg.feat_cyc || 0).toLocaleString()}</td>
-        <td>${(msg.inf_cyc || 0).toLocaleString()}</td>
-        <td>${totalUs} µs</td>`;
-      tbody.prepend(tr);
+      tbody.prepend(buildEventRow(msg));
       while (tbody.children.length > 60) tbody.removeChild(tbody.lastChild);
     }
 
     function handleSummary(msg) {
       if (!msg) return;
+      state.summary = msg;
       if (msg.error) {
-        document.getElementById("summary-line").textContent = `固件报错: ${msg.error}`;
+        setSummaryLine(`固件报错: ${msg.error}`);
         return;
       }
       const p = msg.tp + msg.fp ? msg.tp / (msg.tp + msg.fp) : 0;
       const r = msg.tp + msg.fn ? msg.tp / (msg.tp + msg.fn) : 0;
       const f1 = p + r ? (2 * p * r) / (p + r) : 0;
-      document.getElementById("summary-line").textContent =
-        `自测完成 N=${msg.n} · F1=${f1.toFixed(4)} · 平均推理 ${msg.inf_cyc_avg} cyc · 平均特征 ${msg.feat_cyc_avg} cyc`;
+      setSummaryLine(
+        `自测完成 N=${msg.n} · F1=${f1.toFixed(4)} · 平均推理 ${msg.inf_cyc_avg} cyc · 平均特征 ${msg.feat_cyc_avg} cyc`);
     }
 
     function stopTransports() {
@@ -684,42 +771,68 @@
       if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     }
 
-    function startHttpPolling(dev) {
+    function startHttpPolling(dev, seq) {
       transport = "http";
-      lastHttpId = 0;
       let pollInFlight = false;
       document.getElementById("chart-hint").textContent = `同源 HTTP 适配 · virtedge/${dev}/#`;
       const poll = async () => {
-        if (pollInFlight) return;
+        if (pollInFlight || seq !== connectSeq || activeDevice !== dev) return;
         pollInFlight = true;
         try {
-          const resp = await fetch(`/api/state?device=${encodeURIComponent(dev)}&since=${lastHttpId}`, { cache: "no-store" });
+          const resp = await fetch(`/api/state?device=${encodeURIComponent(dev)}&since=${state.lastHttpId}`, { cache: "no-store" });
+          if (seq !== connectSeq || activeDevice !== dev) return;
           if (!resp.ok) throw new Error(String(resp.status));
           const snap = await resp.json();
+          if (seq !== connectSeq || activeDevice !== dev) return;
           updateDeviceList(snap.known_devices);
           setPill("mqtt-pill", "mqtt-state", snap.mqtt_connected ? "online" : "connecting",
                   snap.mqtt_connected ? "MQTT 已连接" : "Broker 重连中…");
-          const online = snap.status === "online";
-          setPill("dev-pill", "dev-state", online ? "online" : "offline", online ? "MCU 在线" : "MCU 离线");
-          setPill("stream-pill", "stream-state", snap.stream_ready ? "stream" : "",
-                  snap.stream_ready ? "UART RX 流式就绪" : "等待流式就绪");
-          if (snap.boot) handleBoot(snap.boot);
-          if (snap.summary) handleSummary(snap.summary);
+          state.online = snap.status === "online";
+          state.streamReady = Boolean(snap.stream_ready);
+          setPill("dev-pill", "dev-state", state.online ? "online" : "offline", state.online ? "MCU 在线" : "MCU 离线");
+          setPill("stream-pill", "stream-state", state.streamReady ? "stream" : "",
+                  state.streamReady ? "UART RX 流式就绪" : "等待流式就绪");
+          if (snap.boot) {
+            const bJson = JSON.stringify(snap.boot);
+            if (bJson !== state.lastBootJson) {
+              state.lastBootJson = bJson;
+              handleBoot(snap.boot);
+            }
+          }
+          if (snap.summary) {
+            const sJson = JSON.stringify(snap.summary);
+            if (sJson !== state.lastSummaryJson) {
+              state.lastSummaryJson = sJson;
+              handleSummary(snap.summary);
+            }
+          }
           if (snap.ctrl_ack) handleCtrlAck(snap.ctrl_ack);
-          if (snap.cal_done) handleCalDone(snap.cal_done);
+          if (snap.cal_done) {
+            const cJson = JSON.stringify(snap.cal_done);
+            if (cJson !== state.lastCalDoneJson) {
+              state.lastCalDoneJson = cJson;
+              handleCalDone(snap.cal_done);
+            }
+          }
           if (snap.stream_cfg) {
-            streamCfg = { ...streamCfg, ...snap.stream_cfg };
+            state.streamCfg = { ...state.streamCfg, ...snap.stream_cfg };
             renderStreamCfg();
+          }
+          if (typeof snap.last_id === "number" && snap.last_id < state.lastHttpId) {
+            // 服务端已重启（事件 ID 回绕）；重置增量游标以接收新事件，同时保留客户端历史
+            state.lastHttpId = 0;
           }
           if (Array.isArray(snap.events)) {
             for (const ev of snap.events) {
-              if (ev._id <= lastHttpId) continue;
-              lastHttpId = ev._id;
+              if (ev._id <= state.lastHttpId) continue;
+              state.lastHttpId = ev._id;
               handleInference(ev);
             }
           }
         } catch {
-          setPill("mqtt-pill", "mqtt-state", "offline", "HTTP 连接断开");
+          if (seq === connectSeq && activeDevice === dev) {
+            setPill("mqtt-pill", "mqtt-state", "offline", "HTTP 连接断开");
+          }
         } finally {
           pollInFlight = false;
         }
@@ -728,30 +841,42 @@
       pollTimer = setInterval(poll, 350);
     }
 
-    function startWebSocket(url, dev) {
+    function startWebSocket(url, dev, seq) {
       transport = "ws";
       const prefix = `virtedge/${dev}`;
       document.getElementById("chart-hint").textContent = `订阅 ${prefix}/#`;
       setPill("mqtt-pill", "mqtt-state", "connecting", "连接中…");
 
-      client = mqtt.connect(url, { reconnectPeriod: 2000, connectTimeout: 5000 });
-      client.on("connect", () => {
+      const c = mqtt.connect(url, { reconnectPeriod: 2000, connectTimeout: 5000 });
+      client = c;
+      c.on("connect", () => {
+        if (seq !== connectSeq || activeDevice !== dev) return;
         setPill("mqtt-pill", "mqtt-state", "online", "MQTT 已连接");
-        client.subscribe(`${prefix}/#`);
+        c.subscribe(`${prefix}/#`);
       });
-      client.on("reconnect", () => setPill("mqtt-pill", "mqtt-state", "connecting", "重连中…"));
-      client.on("close", () => setPill("mqtt-pill", "mqtt-state", "offline", "已断开"));
-      client.on("error", () => setPill("mqtt-pill", "mqtt-state", "offline", "连接失败"));
-      client.on("message", (topic, payload) => {
+      c.on("reconnect", () => {
+        if (seq !== connectSeq || activeDevice !== dev) return;
+        setPill("mqtt-pill", "mqtt-state", "connecting", "重连中…");
+      });
+      c.on("close", () => {
+        if (seq !== connectSeq || activeDevice !== dev) return;
+        setPill("mqtt-pill", "mqtt-state", "offline", "已断开");
+      });
+      c.on("error", () => {
+        if (seq !== connectSeq || activeDevice !== dev) return;
+        setPill("mqtt-pill", "mqtt-state", "offline", "连接失败");
+      });
+      c.on("message", (topic, payload) => {
+        if (seq !== connectSeq || activeDevice !== dev) return;
         const text = payload.toString("utf-8");
         if (topic === `${prefix}/status`) {
-          const online = text.trim() === "online";
-          setPill("dev-pill", "dev-state", online ? "online" : "offline", online ? "MCU 在线" : "MCU 离线");
+          state.online = text.trim() === "online";
+          setPill("dev-pill", "dev-state", state.online ? "online" : "offline", state.online ? "MCU 在线" : "MCU 离线");
           return;
         }
         if (topic === `${prefix}/stream_ready`) {
-          const ready = text.trim().length > 0;
-          setPill("stream-pill", "stream-state", ready ? "stream" : "", ready ? "UART RX 流式就绪" : "等待流式就绪");
+          state.streamReady = text.trim().length > 0;
+          setPill("stream-pill", "stream-state", state.streamReady ? "stream" : "", state.streamReady ? "UART RX 流式就绪" : "等待流式就绪");
           return;
         }
         let msg;
@@ -762,37 +887,51 @@
         else if (topic === `${prefix}/ctrl_ack`) handleCtrlAck(msg);
         else if (topic === `${prefix}/cal_done`) handleCalDone(msg);
         else if (topic === `${prefix}/stream_cfg`) {
-          streamCfg = { ...streamCfg, ...msg };
+          state.streamCfg = { ...state.streamCfg, ...msg };
           renderStreamCfg();
         } else if (topic === `${prefix}/stream_error`) {
-          document.getElementById("summary-line").textContent = `流式帧异常: seq=${msg.seq} error=${msg.error}`;
+          setSummaryLine(`流式帧异常: seq=${msg.seq} error=${msg.error}`);
         }
       });
     }
 
     async function connect(forceWs = false) {
+      const mySeq = ++connectSeq;
       stopTransports();
       const url = document.getElementById("ws-url").value.trim();
       const dev = document.getElementById("dev-id").value.trim() || "virtedge-01";
+      const switched = dev !== activeDevice;
+      activeDevice = dev;
+      state = getDeviceSession(dev);
+      updateDeviceList([dev]);
+      if (switched) {
+        renderDeviceView();
+      }
       const qTransport = new URLSearchParams(location.search).get("transport");
 
       if (!forceWs && qTransport !== "ws" && location.protocol.startsWith("http")) {
         try {
           const probe = await fetch(`/api/state?device=${encodeURIComponent(dev)}&since=999999999`, { cache: "no-store" });
+          if (mySeq !== connectSeq) return;
           if (probe.ok) {
-            startHttpPolling(dev);
+            startHttpPolling(dev, mySeq);
             return;
           }
         } catch {
+          if (mySeq !== connectSeq) return;
           // 静态托管无 /api/state，直接走 MQTT over WebSocket
         }
       }
-      startWebSocket(url, dev);
+      if (mySeq !== connectSeq) return;
+      startWebSocket(url, dev, mySeq);
     }
 
-    document.getElementById("btn-connect").addEventListener("click", () => { clearData(); connect(false); });
+    document.getElementById("btn-connect").addEventListener("click", () => connect(false));
     document.getElementById("dev-id").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") { clearData(); connect(false); }
+      if (e.key === "Enter") connect(false);
+    });
+    document.getElementById("ws-url").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") connect(false);
     });
     document.getElementById("btn-clear").addEventListener("click", clearData);
     document.getElementById("btn-export-csv").addEventListener("click", () => exportHistory("csv"));
@@ -808,7 +947,7 @@
       sendCmd({ asset_shift: Number(e.target.value) });
     });
     document.getElementById("btn-pause").addEventListener("click", () => {
-      sendCmd({ paused: !streamCfg.paused });
+      sendCmd({ paused: !state.streamCfg.paused });
     });
     for (const key of THR_MODE_NAMES) {
       document.getElementById("thr-" + key).addEventListener("click", () => {
@@ -823,11 +962,11 @@
       sendMcuCmd({ op: "cal_start", samples: 20, target_mode: "asset_snr" });
     });
     document.getElementById("btn-cal-restore").addEventListener("click", () => {
-      const dev = document.getElementById("dev-id").value.trim() || "virtedge-01";
+      const dev = currentDevice();
       let saved = null;
       try { saved = JSON.parse(localStorage.getItem(`virtedge_cal_${dev}`) || "null"); } catch {}
       if (!saved || !(saved.alpha > 0)) {
-        document.getElementById("summary-line").textContent = "未找到已缓存的设备基线，请先执行一次基线校准。";
+        setSummaryLine("未找到已缓存的设备基线，请先执行一次基线校准。");
         return;
       }
       sendMcuCmd({ op: "set_cal", alpha: saved.alpha, s0: saved.s0 || 0, iqr: saved.iqr || 0, target_mode: saved.target_mode || "asset_snr" });
@@ -851,8 +990,6 @@
     if (params.get("device")) {
       document.getElementById("dev-id").value = params.get("device");
     }
-    renderStreamCfg();
-    renderThrState();
     connect(false);
   </script>
 </body>
