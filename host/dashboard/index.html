@@ -304,6 +304,7 @@
         sumFeat: 0, sumInf: 0,
         history: [],
         lastHttpId: 0,
+        lastInstanceId: null,
         online: false,
         streamReady: false,
         boot: null,
@@ -779,11 +780,34 @@
         if (pollInFlight || seq !== connectSeq || activeDevice !== dev) return;
         pollInFlight = true;
         try {
-          const resp = await fetch(`/api/state?device=${encodeURIComponent(dev)}&since=${state.lastHttpId}`, { cache: "no-store" });
+          const reqSince = state.lastHttpId;
+          const resp = await fetch(`/api/state?device=${encodeURIComponent(dev)}&since=${reqSince}`, { cache: "no-store" });
           if (seq !== connectSeq || activeDevice !== dev) return;
           if (!resp.ok) throw new Error(String(resp.status));
-          const snap = await resp.json();
+          let snap = await resp.json();
           if (seq !== connectSeq || activeDevice !== dev) return;
+
+          const serverRestarted =
+            (typeof snap.instance_id === "string" && state.lastInstanceId !== null && snap.instance_id !== state.lastInstanceId) ||
+            (typeof snap.last_id === "number" && snap.last_id < reqSince);
+          if (serverRestarted) {
+            // 服务端已重启（实例 ID 变化或事件游标回绕）：保留客户端历史，重置本设备游标并立即从最新可用事件起全量续拉
+            state.lastHttpId = 0;
+            state.lastBootJson = null;
+            state.lastSummaryJson = null;
+            state.lastCalDoneJson = null;
+            if (reqSince > 0 && typeof snap.last_id === "number" && snap.last_id > 0) {
+              const resp2 = await fetch(`/api/state?device=${encodeURIComponent(dev)}&since=0`, { cache: "no-store" });
+              if (seq !== connectSeq || activeDevice !== dev) return;
+              if (!resp2.ok) throw new Error(String(resp2.status));
+              snap = await resp2.json();
+              if (seq !== connectSeq || activeDevice !== dev) return;
+            }
+          }
+          if (typeof snap.instance_id === "string") {
+            state.lastInstanceId = snap.instance_id;
+          }
+
           updateDeviceList(snap.known_devices);
           setPill("mqtt-pill", "mqtt-state", snap.mqtt_connected ? "online" : "connecting",
                   snap.mqtt_connected ? "MQTT 已连接" : "Broker 重连中…");
@@ -817,10 +841,6 @@
           if (snap.stream_cfg) {
             state.streamCfg = { ...state.streamCfg, ...snap.stream_cfg };
             renderStreamCfg();
-          }
-          if (typeof snap.last_id === "number" && snap.last_id < state.lastHttpId) {
-            // 服务端已重启（事件 ID 回绕）；重置增量游标以接收新事件，同时保留客户端历史
-            state.lastHttpId = 0;
           }
           if (Array.isArray(snap.events)) {
             for (const ev of snap.events) {

@@ -93,6 +93,10 @@ def test_dashboard_server_multi_device_and_csv_export():
     )
 
     snap = store.snapshot("virtedge-01", since=0)
+    assert isinstance(snap["instance_id"], str) and len(snap["instance_id"]) >= 16
+    assert store.snapshot("virtedge-01", since=0)["instance_id"] == snap["instance_id"]
+    restarted_store = dashboard_server.MqttStore("127.0.0.1", 1883)
+    assert restarted_store.snapshot("virtedge-01", since=0)["instance_id"] != snap["instance_id"]
     assert snap["known_devices"] == ["stm32-board-02", "virtedge-01"]
     assert len(snap["events"]) == 1
 
@@ -486,8 +490,13 @@ function makeMockEnv({ httpMode }) {
     update() { this.updates++; }
   }
 
-  // 模拟服务端 400 条上限环形缓冲
+  // 模拟服务端 400 条上限环形缓冲 + 实例标识
+  let serverInstanceId = "inst-1";
   const serverDevices = new Map();
+  function restartServer(nextInstanceId) {
+    serverInstanceId = nextInstanceId;
+    serverDevices.clear();
+  }
   function ensureDev(dev) {
     if (!serverDevices.has(dev)) {
       serverDevices.set(dev, { nextId: 1, events: [], status: "online", stream_ready: true, boot: { fw: "test", n: 300, threshold: 3.2189, cpu_hz: 168000000, arena_used: 2260, arena_size: 3072, clk: "systick" } });
@@ -534,10 +543,12 @@ function makeMockEnv({ httpMode }) {
       const since = Number(u.searchParams.get("since") || "0");
       const d = ensureDev(dev);
       const evts = d.events.filter(e => e._id > since);
+      const inst = serverInstanceId;
       return {
         ok: true, status: 200,
         async json() {
           return {
+            instance_id: inst,
             mqtt_connected: true, device: dev, known_devices: [...serverDevices.keys()].sort(),
             status: d.status, boot: d.boot, summary: null, stream_ready: d.stream_ready,
             stream_cfg: null, ctrl_ack: null, cal_done: null, last_id: d.nextId - 1, events: evts,
@@ -578,7 +589,7 @@ function makeMockEnv({ httpMode }) {
     await flush();
   }
 
-  return { elements, charts, downloaded, pushServerEvents, wsClients, flush, tickHttpPoll };
+  return { elements, charts, downloaded, pushServerEvents, restartServer, wsClients, flush, tickHttpPoll };
 }
 
 (async () => {
@@ -701,7 +712,57 @@ function makeMockEnv({ httpMode }) {
   assert.strictEqual(wsCsv.filename, "virtedge-virtedge-01.csv");
   assert.strictEqual(wsCsv.content.trim().split("\n").length, 602); // header + 601 rows
 
-  console.log(JSON.stringify({ http_preserved: 603, ws_preserved: 601, ok: true }));
+  // 3. 服务端重启（小克复现场景）：切到设备 B 期间服务重启，设备 A 新编号 (30) 超过旧编号 (10)，切回设备 A 零漏帧
+  const r = makeMockEnv({ httpMode: true });
+  r.pushServerEvents("virtedge-01", 10, 0);
+  await r.flush();
+  await r.tickHttpPoll();
+  assert.strictEqual(r.elements.get("kpi-count").textContent, "10");
+
+  // 切到设备 B 并轮询
+  r.pushServerEvents("virtedge-02", 4, 50);
+  r.elements.get("dev-id").value = "virtedge-02";
+  r.elements.get("dev-id").dispatch("keydown", { key: "Enter" });
+  await r.flush();
+  await r.tickHttpPoll();
+  assert.strictEqual(r.elements.get("kpi-count").textContent, "4");
+
+  // 服务端重启为 inst-2：设备 B 先感知 inst-2，同时设备 A 产生 30 条新记录 (_id 1..30, seq 100..129)
+  r.restartServer("inst-2");
+  r.pushServerEvents("virtedge-02", 2, 60);
+  r.pushServerEvents("virtedge-01", 30, 100);
+  await r.tickHttpPoll();
+  assert.strictEqual(r.elements.get("kpi-count").textContent, "6");
+
+  // 切回设备 A：保留旧 10 条 (seq 0..9) + 完整拉取新 30 条 (seq 100..129，绝不跳过最早 10 条 100..109)
+  r.elements.get("dev-id").value = "virtedge-01";
+  r.elements.get("btn-connect").click();
+  await r.flush();
+  await r.tickHttpPoll();
+  assert.strictEqual(r.elements.get("kpi-count").textContent, "40");
+  r.elements.get("btn-export-csv").click();
+  const restartRows = r.downloaded[r.downloaded.length - 1].content.trim().split("\n").slice(1);
+  const restartSeqs = restartRows.map(line => Number(line.split(",")[0]));
+  const expectedSeqs1 = [
+    ...Array.from({ length: 10 }, (_, i) => i),
+    ...Array.from({ length: 30 }, (_, i) => 100 + i),
+  ];
+  assert.deepStrictEqual(restartSeqs, expectedSeqs1);
+
+  // 同设备在线期间服务端再次重启为 inst-3 且新编号 (45) >= 旧编号 (30)：同样零漏帧
+  r.restartServer("inst-3");
+  r.pushServerEvents("virtedge-01", 45, 200);
+  await r.tickHttpPoll();
+  assert.strictEqual(r.elements.get("kpi-count").textContent, "85");
+  r.elements.get("btn-export-csv").click();
+  const restartRows2 = r.downloaded[r.downloaded.length - 1].content.trim().split("\n").slice(1);
+  const restartSeqs2 = restartRows2.map(line => Number(line.split(",")[0]));
+  assert.deepStrictEqual(restartSeqs2, [
+    ...expectedSeqs1,
+    ...Array.from({ length: 45 }, (_, i) => 200 + i),
+  ]);
+
+  console.log(JSON.stringify({ http_preserved: 603, ws_preserved: 601, restart_preserved: 85, ok: true }));
 })().catch((err) => { console.error(err); process.exit(1); });
 """
 
@@ -719,6 +780,6 @@ function makeMockEnv({ httpMode }) {
         )
         assert proc.returncode == 0, f"node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         out = json.loads(proc.stdout.strip().splitlines()[-1])
-        assert out == {"http_preserved": 603, "ws_preserved": 601, "ok": True}
+        assert out == {"http_preserved": 603, "ws_preserved": 601, "restart_preserved": 85, "ok": True}
 
 
