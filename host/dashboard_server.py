@@ -21,6 +21,7 @@ import pathlib
 import threading
 import time
 import urllib.parse
+import uuid
 
 import paho.mqtt.client as mqtt
 
@@ -29,10 +30,11 @@ DASHBOARD_DIR = HERE / "dashboard"
 
 
 class MqttStore:
-    def __init__(self, host: str, port: int, max_events: int = 400):
+    def __init__(self, host: str, port: int, max_events: int = 400, instance_id: str | None = None):
         self.lock = threading.Lock()
         self.devices: dict[str, dict] = {}
         self.max_events = max_events
+        self.instance_id = instance_id or uuid.uuid4().hex
         self.connected = False
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"dash-srv-{os.getpid()}")
         self.client.on_connect = self._on_connect
@@ -125,6 +127,7 @@ class MqttStore:
             d = self._dev(dev)
             evts = [e for e in d["events"] if e["_id"] > since]
             return {
+                "instance_id": self.instance_id,
                 "mqtt_connected": self.connected,
                 "device": dev,
                 "known_devices": sorted(self.devices.keys()),
@@ -198,7 +201,7 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
         if parsed.path == "/api/export":
             qs = urllib.parse.parse_qs(parsed.query)
             dev = qs.get("device", ["virtedge-01"])[0]
-            fmt = qs.get("format", ["csv"])[0].lower()
+            fmt = (qs.get("format") or qs.get("fmt") or ["csv"])[0].lower()
             safe_dev = "".join(c if (c.isalnum() or c in "-_") else "_" for c in dev) or "device"
             events = self.store.export_events(dev)
             if fmt == "json":
