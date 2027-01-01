@@ -70,6 +70,135 @@ def test_dashboard_uses_offline_vendored_assets():
     assert (dash / "vendor" / "mqtt.min.js").stat().st_size > 100_000
     assert (dash / "vendor" / "chart.umd.min.js").stat().st_size > 100_000
     assert '"3hp -6dB"' in html
+    for elem_id in ("hw-pill", "dev-list", "btn-flash-save", "btn-flash-erase", "btn-export-csv", "btn-export-json"):
+        assert f'id="{elem_id}"' in html
+
+
+def test_dashboard_server_multi_device_and_csv_export():
+    """验证 dashboard_server 多设备自动发现与 CSV 遥测导出格式化。"""
+    import types
+    import dashboard_server
+
+    store = dashboard_server.MqttStore("127.0.0.1", 1883)
+
+    def feed(topic: str, payload: str):
+        m = types.SimpleNamespace(topic=topic, payload=payload.encode("utf-8"))
+        store._on_message(None, None, m)
+
+    feed("virtedge/virtedge-01/status", "online")
+    feed("virtedge/stm32-board-02/status", "online")
+    feed(
+        "virtedge/virtedge-01/inference",
+        '{"seq":7,"sc":1,"label":0,"score":0.512,"thr":3.218,"snr":14.2,"bin":0,"mode":1,"cal":0,"anomaly":false,"feat_cyc":77305,"inf_cyc":16539,"stream":true,"ts":1700000000.5}',
+    )
+
+    snap = store.snapshot("virtedge-01", since=0)
+    assert snap["known_devices"] == ["stm32-board-02", "virtedge-01"]
+    assert len(snap["events"]) == 1
+
+    csv_text = dashboard_server.format_events_csv(store.export_events("virtedge-01"))
+    rows = csv_text.strip().splitlines()
+    assert rows[0].startswith("seq,sc,label,score,thr,snr,")
+    assert len(rows) == 2
+    assert "7,1,0,0.512,3.218,14.2,0,1,0,false,77305,16539,true," in rows[1]
+
+
+def test_serial_stream_pty_raw_binary_and_bridge_loop():
+    """基于 Linux 伪终端 (pty) 实测 bridge.SerialStream 原始 8N1 二进制透传与桥接主循环。"""
+    import json
+    import os
+    import pty
+    import select
+    import threading
+    import protocol
+
+    with pytest.raises(ValueError, match="unsupported baud"):
+        bridge.SerialStream("/dev/null", baud=12345)
+
+    master_fd, slave_fd = pty.openpty()
+    slave_path = os.ttyname(slave_fd)
+    try:
+        # 1. 原始 8N1 二进制透传：含 Ctrl-C(0x03)、LF(0x0A)、CR(0x0D)、XON/XOFF(0x11/0x13)、0xFF 均不被转义
+        raw_blob = protocol.pack_ctrl_frame(42, protocol.OP_FLASH_SAVE) + bytes([0x00, 0x03, 0x0A, 0x0D, 0x11, 0x13, 0x1A, 0xFF])
+        ser = bridge.SerialStream(slave_path, baud=115200)
+        try:
+            ser.sendall(raw_blob)
+            got = bytearray()
+            while len(got) < len(raw_blob):
+                r, _, _ = select.select([master_fd], [], [], 2.0)
+                assert r, f"timed out reading PTY master, got {len(got)}/{len(raw_blob)}"
+                got.extend(os.read(master_fd, 4096))
+            assert bytes(got) == raw_blob
+        finally:
+            ser.close()
+
+        # 2. 端到端桥接循环通过 --serial 路径读取 MCU JSON 行并在对端断开 (EIO) 时干净收尾
+        class FakeInfo:
+            def wait_for_publish(self, timeout=None):
+                return None
+
+        class FakeMqtt:
+            def __init__(self):
+                self.events = []
+
+            def publish(self, topic, payload, qos=0, retain=False):
+                self.events.append((topic, payload, retain))
+                return FakeInfo()
+
+        boot_line = json.dumps({
+            "boot": True, "fw": "hw-test", "n": 0, "threshold": 3.2,
+            "clk": "dwt", "cpu_hz": 168_000_000, "pll_168m": True, "persist_seq": 2,
+        }) + "\r\n"
+        inf_line = json.dumps({
+            "seq": 10, "sc": 1, "label": 0, "score": 0.41, "anomaly": False,
+            "feat_cyc": 77305, "inf_cyc": 16539, "stream": True, "q_out": [0, 1],
+        }) + "\r\n"
+
+        def mcu_writer():
+            import time
+            time.sleep(0.05)
+            os.write(master_fd, (boot_line + inf_line).encode("utf-8"))
+            time.sleep(0.05)
+            os.close(master_fd)
+
+        t = threading.Thread(target=mcu_writer, daemon=True)
+        t.start()
+
+        client = FakeMqtt()
+        sock_lock = threading.Lock()
+        uart_sock = [None]
+        stats = {
+            "boot": 0, "inference": 0, "summary": 0, "stream_ready": 0,
+            "stream_error": 0, "ctrl_ack": 0, "cal_done": 0,
+            "rx_frames": 0, "mcu_cmds": 0, "invalid": 0, "reconnects": 0,
+        }
+        rc = bridge.run_uart_bridge_loop(
+            client=client,
+            device="stm32-hw",
+            uart_host="unused",
+            uart_port=0,
+            connect_timeout=2.0,
+            auto_reconnect=False,
+            reconnect_delay=0.05,
+            exit_on_done=False,
+            sock_lock=sock_lock,
+            uart_sock=uart_sock,
+            stats=stats,
+            max_sessions=1,
+            serial_port=slave_path,
+            baud=115200,
+        )
+        t.join(timeout=2.0)
+        master_fd = -1  # already closed by mcu_writer
+        assert rc == 0
+        assert stats["boot"] == 1
+        assert stats["inference"] == 1
+        topics = [t_name for t_name, _, _ in client.events]
+        assert topics == ["virtedge/stm32-hw/status", "virtedge/stm32-hw/boot", "virtedge/stm32-hw/inference"]
+    finally:
+        os.close(slave_fd)
+        if master_fd >= 0:
+            os.close(master_fd)
 
 
 def test_bridge_auto_reconnect_over_loopback_tcp():
