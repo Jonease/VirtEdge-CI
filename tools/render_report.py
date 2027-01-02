@@ -149,6 +149,16 @@ def render_report(
                 f"{_fmt_opt(arena_ck.get('limit'), 'B', '≤ ')} | "
                 f"{_status_badge(arena_ck.get('ok'))} |"
             )
+        stack_peak = resources.get("stack_peak_bytes")
+        if stack_peak is not None:
+            stack_ck = res_checks.get("stack_peak_bytes", {})
+            lines.append(
+                f"| 主栈高水印峰值 (Stack HWM) | {stack_peak:,} / {resources.get('stack_size_bytes', 8192):,} B | "
+                f"{_fmt_opt(base.get('stack_peak_bytes'), 'B')} | "
+                f"{fmt_delta(stack_peak, base.get('stack_peak_bytes'), 'B')} | "
+                f"{_fmt_opt(stack_ck.get('limit'), 'B', '≤ ')} | "
+                f"{_status_badge(stack_ck.get('ok'))} |"
+            )
 
     if evaluation:
         feat_cyc = lat.get("feat_cyc_avg")

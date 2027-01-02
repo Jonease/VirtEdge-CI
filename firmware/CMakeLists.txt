@@ -88,6 +88,7 @@ target_compile_options(tflm PRIVATE -w -fsigned-char)
 # ---------------------------------------------------------------- 应用
 option(VE_SKIP_SELFTEST "Skip embedded self-test and enter UART RX streaming mode immediately" OFF)
 option(VE_HW_PLL_168MHZ "Configure STM32F407 PLL to 168 MHz (HSE 8 MHz / HSI fallback) for real hardware" OFF)
+option(VE_HW_IWDG "Enable STM32F407 Independent Watchdog (~4 s timeout) for real hardware" OFF)
 
 set(APP_SRCS
   src/main.cc
@@ -110,6 +111,9 @@ if(VE_SKIP_SELFTEST)
 endif()
 if(VE_HW_PLL_168MHZ)
   target_compile_definitions(virtedge.elf PRIVATE VE_HW_PLL_168MHZ=1)
+endif()
+if(VE_HW_IWDG)
+  target_compile_definitions(virtedge.elf PRIVATE VE_HW_IWDG=1)
 endif()
 execute_process(COMMAND git describe --always --dirty
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}

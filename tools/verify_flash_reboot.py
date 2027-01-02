@@ -208,20 +208,30 @@ def verify_hw_pll_boot(renode_bin: pathlib.Path, hw_pll_elf: pathlib.Path) -> di
         reader = UartLineReader(sock)
         _mon_exec(mon_port, ["start"])
         boot, ready = reader.read_json_lines(2)
+        sock.sendall(protocol.pack_mcu_cmd_json(10, {"op": "get_state"}))
+        (ack,) = reader.read_json_lines(1)
         sock.close()
+        stack_peak = int(ack.get("stack_peak", 0))
         ok = (
             boot.get("boot") is True
             and boot.get("rc") == [0, 0]
             and boot.get("pll_168m") is True
+            and boot.get("iwdg") is True
+            and isinstance(boot.get("rst"), str) and len(boot["rst"]) > 0
             and boot.get("apb1_hz") == 42_000_000
             and boot.get("rx_buf") == 4096
             and ready.get("stream_ready") is True
+            and ack.get("ok") is True
+            and 0 < stack_peak <= 6144
         )
         return {
             "passed": ok,
             "pll_168m": boot.get("pll_168m"),
+            "iwdg": boot.get("iwdg"),
+            "rst": boot.get("rst"),
             "apb1_hz": boot.get("apb1_hz"),
             "rx_buf": boot.get("rx_buf"),
+            "stack_peak_bytes": stack_peak,
             "rc": boot.get("rc"),
         }
     finally:

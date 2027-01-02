@@ -83,7 +83,7 @@ jobs:
           python3 tools/check_resources.py \
             --elf firmware/build_stream/virtedge.elf \
             --out build/resources_stream.json
-          cmake -S firmware -B firmware/build_hw_pll -DVE_SKIP_SELFTEST=ON -DVE_HW_PLL_168MHZ=ON
+          cmake -S firmware -B firmware/build_hw_pll -DVE_SKIP_SELFTEST=ON -DVE_HW_PLL_168MHZ=ON -DVE_HW_IWDG=ON
           cmake --build firmware/build_hw_pll -j"$(nproc)"
           python3 tools/check_resources.py \
             --elf firmware/build_hw_pll/virtedge.elf \

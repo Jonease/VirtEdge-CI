@@ -31,13 +31,13 @@ Renode STM32F407VG ──► CMSIS-DSP 1024 点 RFFT (36 维特征) ──► TF
 | 目录 / 文件 | 说明 |
 |---|---|
 | `training/` | 多数据集零泄漏加载器（`datasets/`：CWRU、UORED-VAFCLS、XJTU-SY、NASA IMS、Paderborn KAt 适配器）、36 维特征提取参考实现（`features.py`）、自适应阈值与无监督 SNR LUT 参考实现（`threshold.py`）、7 模型基线与体积估算（`baselines.py`）、对比与 5 维消融套件（`benchmark.py`）、跨负载/跨轴承 INT8 训练与导出（`train.py`），以及入库产物（`artifacts/`，含 `benchmark_results.json` 与 `hil_{uored,xjtu}.json`） |
-| `firmware/` | STM32F407VG 裸机固件（CMake + `arm-none-eabi-gcc`，热路径 DSP/CMSIS-NN `-O3` + 全局 `-Os`）：USART2 `RXNE` 中断驱动 4 KB 环形接收缓冲（含 25 ms 字节间超时自愈与溢出计数）、可选真板 168 MHz PLL 时钟配置（`-DVE_HW_PLL_168MHZ=ON`，HSE 8 MHz / HSI 16 MHz 回退，APB1 42 MHz 自动重算波特率）、Flash Sector 11 (`0x080E0000`, 128 KB) 磨损均衡 + CRC-16 掉电持久化校准槽（`src/persist.{h,c}`，掉电撕裂自动回退 `seq-1`）、DWT/SysTick 周期计数、Flash 半表 Hann 窗 + CMSIS-DSP 1024 点 RFFT（36 维特征）、TFLM + CMSIS-NN INT8 推理、片上自适应阈值（`src/threshold.{h,c}`：SNR LUT / 按设备在线 IQR 校准 / M-of-K 告警防抖 / 校准期静音 / `SET_CAL` 参数恢复）、零堆 JSON 输出、半字节查表 CRC-16 `'VE'`/`'VC'` 双帧流式循环（可选 `-DVE_SKIP_SELFTEST=ON` 跳过内置自测） |
+| `firmware/` | STM32F407VG 裸机固件（CMake + `arm-none-eabi-gcc`，热路径 DSP/CMSIS-NN `-O3` + 全局 `-Os`）：USART2 `RXNE` 中断驱动 4 KB 环形接收缓冲（含 25 ms 字节间超时自愈、溢出与错帧自诊断计数）、8 KB 主栈高水印峰值检测（`0xA5A5A5A5` 涂色扫描）、`RCC->CSR` 复位源上报、可选真板 168 MHz PLL 时钟（`-DVE_HW_PLL_168MHZ=ON`）与 4 秒独立看门狗（`-DVE_HW_IWDG=ON`）、Flash Sector 11 (`0x080E0000`, 128 KB) 磨损均衡 + CRC-16 掉电持久化校准槽（`src/persist.{h,c}`，掉电撕裂自动回退 `seq-1`）、DWT/SysTick 周期计数、Flash 半表 Hann 窗 + CMSIS-DSP 1024 点 RFFT（36 维特征）、TFLM + CMSIS-NN INT8 推理、片上自适应阈值（`src/threshold.{h,c}`：SNR LUT / 按设备在线 IQR 校准 / M-of-K 告警防抖 / 校准期静音 / `SET_CAL` 参数恢复）、零堆 JSON 输出、半字节查表 CRC-16 `'VE'`/`'VC'` 双帧流式循环（可选 `-DVE_SKIP_SELFTEST=ON` 跳过内置自测） |
 | `renode/` | Renode 平台配置（`virtedge.repl`）、仿真启动脚本（`virtedge.resc`）和 Robot Framework HIL 测试（`virtedge.robot`） |
 | `host/` | 双帧二进制协议（`protocol.py`：2058 B `'VE'` 数据帧 + 24 B `'VC'` 控制帧，支持 `SET_MODE / CAL_START / CAL_RESET / GET_STATE / SET_DEBOUNCE / SET_CAL / FLASH_SAVE / FLASH_ERASE`）、同时支持 Renode TCP 与物理串口（`--serial /dev/ttyACM0 --baud 115200`，POSIX 原生 raw `termios` 零额外依赖）及断线自动重连的双向桥接（`bridge.py`）、实时振动推流与流控（`streamer.py`，支持 SNR 与异构基线偏移模拟）、同源 HTTP/MQTT 看板服务（`dashboard_server.py`，含多设备发现与 `/api/export` CSV/JSON 导出）、全离线静态化实时看板（`dashboard/index.html` + `dashboard/vendor/`，展示 Flash Sector 11 代次/`rx_ovr`/168M PLL 状态并支持一键写入/擦除 Flash 与离线导出）、Mosquitto 配置（`mosquitto.conf`）、共用轻量 `Dockerfile` 与带健康检查的一键编排（`docker-compose.yml`） |
-| `tools/` | Flash/RAM/Arena 门限检查（`check_resources.py`）、Golden 与自适应阈值对齐评估（`evaluate.py`）、基线 Δ 对比报告生成（`render_report.py`）、跨数据集临时目录虚拟 HIL 验证器（`verify_cross_dataset_hil.py`）、Renode Flash Sector 11 跨 CPU 复位恢复与 168 MHz PLL 启动专项门禁（`verify_flash_reboot.py`）、对比/消融绘图脚本（`plot_benchmarks.py`）、自测与双向流式/突发/Flash 持久化/校准/防抖/超时端到端 MQTT 校验（`verify_e2e_mqtt.py`、`verify_e2e_stream.py`）与性能基线（`baseline.json`） |
-| `tests/` | `pytest` 单元测试与门禁负向测试（60 项，由 50 个测试函数经参数化展开）：覆盖片上自适应阈值（宿主 `gcc -Werror` 编译真实 `threshold.c` 与 Python 逐帧交叉校验、M-of-K 防抖、校准期静音与 `SET_CAL`）、Flash Sector 11 掉电持久化（宿主 `gcc -Werror` 编译真实 `persist.c` 模拟 NOR Flash 物理约束、磨损均衡、写撕裂回退与扇区回绕）、`bridge.py` 真实 loopback TCP 断线自动重连与 Linux `pty` 物理串口 8N1 原始二进制透传、看板多设备发现/CSV 导出与离线资产检查、多数据集零泄漏切分、Paderborn `.mat` 解析、ADC 尺度不变性、`>1 LSB` 漂移、周期退化、分场景 F1 跌落、Flash/RAM/Arena 超限、CRC-16 错帧与 `'VE'/'VC'` 双帧协议 |
-| `docs/` | 看板真实运行截图（`dashboard_live.png`）、完整多数据集对比与消融实验报告（[`benchmark_report.md`](docs/benchmark_report.md)）及 5 张高清图表（`figures/`） |
-| `.github/workflows/` | 自动虚拟 HIL CI（`ci.yml`，含去重触发与 `concurrency`、`pip` 缓存、`pytest`、绘图冒烟、三套 STM32F407VG 固件门禁：双模式 + `-DVE_SKIP_SELFTEST=ON` 纯流式 + `-DVE_HW_PLL_168MHZ=ON` 真板 168 MHz PLL、Renode Flash Sector 11 跨复位持久化与 PLL 启动验证、双向流式/突发 0 溢出/持久化/防抖/超时/校准 E2E、Job Summary 与 PR 基线 Δ 幂等评论）与手动重新训练工作流（`train.yml`） |
+| `tools/` | Flash/RAM/Arena/主栈高水印门限检查（`check_resources.py`）、Golden 与自适应阈值对齐评估（`evaluate.py`）、基线 Δ 对比报告生成（`render_report.py`）、跨数据集临时目录虚拟 HIL 验证器（`verify_cross_dataset_hil.py`）、Renode Flash Sector 11 跨 CPU 复位恢复与 168 MHz PLL/IWDG 启动专项门禁（`verify_flash_reboot.py`）、对比/消融绘图脚本（`plot_benchmarks.py`）、自测与双向流式/突发/Flash 持久化/自诊断/校准/防抖/超时端到端 MQTT 校验（`verify_e2e_mqtt.py`、`verify_e2e_stream.py`）与性能基线（`baseline.json`） |
+| `tests/` | `pytest` 单元测试与门禁负向测试（61 项，由 51 个测试函数经参数化展开）：覆盖片上自适应阈值（宿主 `gcc -Werror` 编译真实 `threshold.c` 与 Python 逐帧交叉校验、M-of-K 防抖、校准期静音与 `SET_CAL`）、Flash Sector 11 掉电持久化（宿主 `gcc -Werror` 编译真实 `persist.c` 模拟 NOR Flash 物理约束、磨损均衡、写撕裂回退与扇区回绕）、`bridge.py` 真实 loopback TCP 断线自动重连与 Linux `pty` 物理串口 8N1 原始二进制透传、看板多设备发现/CSV 导出与离线资产检查、多数据集零泄漏切分、Paderborn `.mat` 解析、ADC 尺度不变性、`>1 LSB` 漂移、周期退化、分场景 F1 跌落、Flash/RAM/Arena/主栈高水印超限、CRC-16 错帧与 `'VE'/'VC'` 双帧协议 |
+| `docs/` | 看板真实运行截图（`dashboard_live.png`）、STM32F407VG 物理真板烧录与串口联调手册（[`hardware_bringup.md`](docs/hardware_bringup.md)）、完整多数据集对比与消融实验报告（[`benchmark_report.md`](docs/benchmark_report.md)）及 5 张高清图表（`figures/`） |
+| `.github/workflows/` | 自动虚拟 HIL CI（`ci.yml`，含去重触发与 `concurrency`、`pip` 缓存、`pytest`、绘图冒烟、三套 STM32F407VG 固件门禁：双模式 + `-DVE_SKIP_SELFTEST=ON` 纯流式 + `-DVE_HW_PLL_168MHZ=ON -DVE_HW_IWDG=ON` 真板镜像、Renode Flash Sector 11 跨复位持久化与 PLL/IWDG 启动验证、双向流式/突发 0 溢出/持久化/自诊断/防抖/超时/校准 E2E、Job Summary 与 PR 基线 Δ 幂等评论）与手动重新训练工作流（`train.yml`） |
 
 ## 评估协议与关键发现
 
@@ -91,16 +91,16 @@ Renode STM32F407VG ──► CMSIS-DSP 1024 点 RFFT (36 维特征) ──► TF
 
 仓库默认固件内置 CWRU 5 场景 × 60 条平衡测试向量（共 300 条，9 类故障分层抽样），默认启用片上无监督 SNR 分档 LUT，完成后自动进入 UART RX 实时流式 + `'VC'` 控制帧模式；同时使用 [`tools/verify_cross_dataset_hil.py`](tools/verify_cross_dataset_hil.py) 在独立临时目录零改动固件源码验证了 **UORED-VAFCLS** 与 **XJTU-SY** 跨轴承模型（原始波形不入库，严守许可证合规）：
 
-| 实测数据集（未见测试域） | 固件本体 Flash | INT8 模型 | 总 RAM / Arena | Golden `q_out` 最大误差 | 平均特征 / 推理周期（168 MHz 估算） | 虚拟 MCU 实测检测表现 | 门禁 |
+| 实测数据集（未见测试域） | 固件本体 Flash | INT8 模型 | 总 RAM / Arena / 栈峰值 | Golden `q_out` 最大误差 | 平均特征 / 推理周期（168 MHz 估算） | 虚拟 MCU 实测检测表现 | 门禁 |
 |---|---:|---:|---:|---:|---:|---|:-:|
-| **CWRU**（默认 CI，自适应阈值 + 真板就绪加固，300 窗） | 69,980 B *(纯流式 69,436 B / PLL 69,676 B)* | 9,392 B | **27,520 B** *(含 4 KB RX 环形缓冲)* / 2,260 B | **0 LSB**（100%，10,800 输出；阈值误差 5.4e-7） | **77,305 cyc** (≈460 µs) / **16,539 cyc** (≈98 µs) | 5 场景全部 `F1 = 1.0000 / AUC = 1.0000 / FPR = 0%`；双向流式 10/10 **0 LSB**、CRC 错帧拦截 ✓、断帧超时自愈 ✓、SNR LUT 切换 ✓、2.5× 在线校准（校准期零误报 / FP 4→0 / TP 4/4）✓、2/3 防抖 ✓、`SET_CAL` 恢复 ✓、**Sector 11 跨 CPU 复位持久化 ✓**、**4,116 B 双帧突发 `rx_ovr=0` ✓**、**168 MHz PLL 启动 ✓** | **PASS** |
-| **UORED-VAFCLS**（离线 HIL 归档，v1.0.0 单静态，Fold 0，120 窗） | 62,132 B | 9,376 B | 27,808 B / 2,260 B | **0 LSB**（100%，4,320 输出） | 80,650 cyc (≈480 µs) / 18,608 cyc (≈111 µs) | Clean: `AUC = 0.8933 / F1 = 0.7368`；5 dB: `AUC = 0.9144 / FPR = 0% / F1 = 0.2353` *(现已内置自动 LOBO SNR LUT 导出与片上查表，本地重跑 `verify_cross_dataset_hil.py` 即可刷新至 F1 ~0.75)* | **PASS** |
-| **XJTU-SY**（离线 HIL 归档，v1.0.0 单静态，Fold 0，120 窗） | 62,132 B | 9,376 B | 27,808 B / 2,260 B | **0 LSB**（100%，4,320 输出） | 80,648 cyc (≈480 µs) / 18,611 cyc (≈111 µs) | Clean: `AUC = 1.0000 / F1 = 0.8889 / FPR = 0%`；5 dB: `AUC = 1.0000 / F1 = 0.8000 / FPR = 0%` | **PASS** |
+| **CWRU**（默认 CI，真板就绪 + 可靠性加固，300 窗） | 70,568 B *(纯流式 69,976 B / PLL+IWDG 70,328 B)* | 9,392 B | **27,540 B** / 2,260 B / **1,632 B** *(8 KB 栈 19.9%)* | **0 LSB**（100%，10,800 输出；阈值误差 5.4e-7） | **77,305 cyc** (≈460 µs) / **16,539 cyc** (≈98 µs) | 5 场景全部 `F1 = 1.0000 / AUC = 1.0000 / FPR = 0%`；双向流式 10/10 **0 LSB**、CRC/超时自愈与自诊断 ✓、SNR LUT ✓、2.5× 在线校准（FP 4→0 / TP 4/4）✓、2/3 防抖 ✓、`SET_CAL` ✓、**Sector 11 跨复位持久化 ✓**、**4,116 B 双帧突发 `rx_ovr=0` ✓**、**168 MHz PLL + 4s IWDG 启动 ✓** | **PASS** |
+| **UORED-VAFCLS**（离线 HIL 归档，v1.0.0 单静态，Fold 0，120 窗） | 62,132 B | 9,376 B | 27,808 B / 2,260 B / — | **0 LSB**（100%，4,320 输出） | 80,650 cyc (≈480 µs) / 18,608 cyc (≈111 µs) | Clean: `AUC = 0.8933 / F1 = 0.7368`；5 dB: `AUC = 0.9144 / FPR = 0% / F1 = 0.2353` *(现已内置自动 LOBO SNR LUT 导出与片上查表，本地重跑 `verify_cross_dataset_hil.py` 即可刷新至 F1 ~0.75)* | **PASS** |
+| **XJTU-SY**（离线 HIL 归档，v1.0.0 单静态，Fold 0，120 窗） | 62,132 B | 9,376 B | 27,808 B / 2,260 B / — | **0 LSB**（100%，4,320 输出） | 80,648 cyc (≈480 µs) / 18,611 cyc (≈111 µs) | Clean: `AUC = 1.0000 / F1 = 0.8889 / FPR = 0%`；5 dB: `AUC = 1.0000 / F1 = 0.8000 / FPR = 0%` | **PASS** |
 
 > **边界与门限说明**：
-> - **门限与分区**：链接脚本将 1 MB Flash 划分为 `896 KB` 代码区（Sectors 0–10）+ `128 KB` 掉电校准持久化区（Sector 11 @ `0x080E0000`）；门限为固件本体 Flash ≤ 256 KB、总 Flash ≤ 1 MB（默认 CWRU 含 300 向量总 Flash `684,980 B`）、RAM ≤ 64 KB（当前实占 `27,520 B`，含 4 KB USART2 中断接收环形缓冲）、Arena ≤ 8 KB（配额 `3,072 B`，实占 `2,260 B`）、Golden ≤ 1 LSB、阈值对齐 ≤ 1e-3、周期相对基线 ≤ +10%。
-> - **CI 自动化 vs 离线归档**：GitHub Actions 每次 Push（`main`）/ PR 自动运行 **58 项 `pytest` 单测**（48 个测试函数，含真实 `threshold.c` C-vs-Python 逐帧交叉校验、真实 `persist.c` NOR Flash 物理约束与写撕裂回退测试、`bridge.py` loopback TCP 断线重连测试、离线看板检查及 5 个数据集零泄漏切分校验）、绘图冒烟测试、**三套 STM32F407VG 固件编译门禁（双模式 + `-DVE_SKIP_SELFTEST=ON` 纯流式 + `-DVE_HW_PLL_168MHZ=ON` 真板 168 MHz PLL）+ Renode HIL + Sector 11 跨复位持久化与 168 MHz PLL 启动门禁 + 双向 MQTT/流式/突发 0 溢出/超时/防抖/在线校准 E2E**；因原始数据集总计 >6 GB、UORED 需 Mendeley 浏览器下载且 XJTU-SY 不可再分发原始波形，4 数据集对比结果与 UORED/XJTU 跨轴承 HIL 指标为本地离线跑完后入库脱敏汇总 JSON（[`docs/benchmark_report.md`](docs/benchmark_report.md) 第 6.2 节）。
-> - **仿真边界**：当前所有 MCU 数据均来自 Renode 1.15.3 功能级仿真（周期数用于版本间回归监控），固件已就绪 168 MHz PLL、USART2 4 KB 中断接收与 Sector 11 掉电持久化，尚未开展物理 STM32F407 实板功耗与实采噪声闭环测试。
+> - **门限与分区**：链接脚本将 1 MB Flash 划分为 `896 KB` 代码区（Sectors 0–10）+ `128 KB` 掉电校准持久化区（Sector 11 @ `0x080E0000`）；门限为固件本体 Flash ≤ 256 KB、总 Flash ≤ 1 MB（默认 CWRU 含 300 向量总 Flash `685,568 B`）、RAM ≤ 64 KB（当前实占 `27,540 B`，含 4 KB USART2 中断接收环形缓冲）、Arena ≤ 8 KB（配额 `3,072 B`，实占 `2,260 B`）、**主栈高水印 ≤ 6,144 B（8 KB 栈 75%，实占 `1,632 B` = 19.9%）**、Golden ≤ 1 LSB、阈值对齐 ≤ 1e-3、周期相对基线 ≤ +10%。
+> - **CI 自动化 vs 离线归档**：GitHub Actions 每次 Push（`main`）/ PR 自动运行 **61 项 `pytest` 单测**（51 个测试函数，含真实 `threshold.c` / `persist.c` 宿主 C 单测、`bridge.py` loopback TCP 与 `pty` 物理串口测试、看板多设备/CSV 导出检查及 5 个数据集零泄漏切分校验）、绘图冒烟测试、**三套 STM32F407VG 固件编译门禁（双模式 + `-DVE_SKIP_SELFTEST=ON` 纯流式 + `-DVE_HW_PLL_168MHZ=ON -DVE_HW_IWDG=ON` 真板生产镜像）+ Renode HIL + 主栈高水印门禁 + Sector 11 跨复位持久化与 PLL/IWDG 启动门禁 + 双向 MQTT/流式/突发 0 溢出/自诊断/超时/防抖/在线校准 E2E**；因原始数据集总计 >6 GB、UORED 需 Mendeley 浏览器下载且 XJTU-SY 不可再分发原始波形，4 数据集对比结果与 UORED/XJTU 跨轴承 HIL 指标为本地离线跑完后入库脱敏汇总 JSON（[`docs/benchmark_report.md`](docs/benchmark_report.md) 第 6.2 节）。
+> - **真板移植**：完整硬件接线、OpenOCD / `st-flash` 烧录与 `bridge.py --serial` 联调步骤见 [`docs/hardware_bringup.md`](docs/hardware_bringup.md)。
 
 ## 快速开始
 
@@ -114,19 +114,19 @@ bash firmware/scripts/fetch_deps.sh
 cmake -S firmware -B firmware/build
 cmake --build firmware/build -j
 
-# 可选：跳过内置自测，编译仅占 ~69.4 KB Flash / 27.5 KB RAM 的纯流式生产固件
+# 可选：跳过内置自测，编译仅占 ~70.0 KB Flash / 27.5 KB RAM 的纯流式生产固件
 # cmake -S firmware -B firmware/build_stream -DVE_SKIP_SELFTEST=ON
 # cmake --build firmware/build_stream -j
 
-# 可选：物理 STM32F407VG 真板固件（跳过自测 + 开启 168 MHz PLL / APB1 42 MHz，HSE 8 MHz 优先并自动回退 HSI 16 MHz）
-# cmake -S firmware -B firmware/build_hw_pll -DVE_SKIP_SELFTEST=ON -DVE_HW_PLL_168MHZ=ON
+# 可选：物理 STM32F407VG 真板固件（跳过自测 + 168 MHz PLL + 4s 独立看门狗 IWDG，详见 docs/hardware_bringup.md）
+# cmake -S firmware -B firmware/build_hw_pll -DVE_SKIP_SELFTEST=ON -DVE_HW_PLL_168MHZ=ON -DVE_HW_IWDG=ON
 # cmake --build firmware/build_hw_pll -j
 ```
 
 ### 2. 运行门禁单测、虚拟 HIL 测试与基线对比报告
 
 ```bash
-# 运行全部 58 项正向/负向门禁、自适应阈值与 Flash 持久化宿主 C 单测、TCP 重连与多数据集零泄漏单测
+# 运行全部 61 项正向/负向门禁、自适应阈值与 Flash 持久化宿主 C 单测、TCP/PTY 串口与多数据集零泄漏单测
 python3 -m pytest -v tests/
 
 mkdir -p build
